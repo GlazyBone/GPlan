@@ -38,6 +38,7 @@ AGPProjectile::AGPProjectile()
 	ProjectileMovement->MaxSpeed = 3000.0f;               //最大飞行速度
 	ProjectileMovement->bRotationFollowsVelocity = true;  //子弹弹头朝向跟随飞行轨迹
 	ProjectileMovement->ProjectileGravityScale = 0.0f;    //不受重力影响
+	ProjectileMovement->bInitialVelocityInLocalSpace = true;//初始速度使用局部空间
 
 	//3秒后自动销毁
 	InitialLifeSpan = 3.0f;
