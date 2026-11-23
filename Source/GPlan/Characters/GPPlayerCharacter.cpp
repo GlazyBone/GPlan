@@ -17,20 +17,20 @@
 
 AGPPlayerCharacter::AGPPlayerCharacter()
 {
-	//开启每帧Tick
+	//相机切换与瞄准时都需要每帧更新所以开启帧更新
 	PrimaryActorTick.bCanEverTick = true;
 
 	//设置碰撞胶囊体大小
-	GetCapsuleComponent()->InitCapsuleSize(42.f, 96.0f);
+	GetCapsuleComponent()->InitCapsuleSize(38.f, 96.0f);
 
-	//默认为第一人称角色朝向不跟控制器
+	//模型仅开启水平方向旋转
 	bUseControllerRotationPitch = false;
 	bUseControllerRotationYaw = true;
 	bUseControllerRotationRoll = false;
 
 	//配置角色移动组件参数
-	GetCharacterMovement()->bOrientRotationToMovement = false; //角色不按输入方向旋转
-	GetCharacterMovement()->bUseControllerDesiredRotation = false;
+	GetCharacterMovement()->bOrientRotationToMovement = false; //角色不按移动方向转身
+	GetCharacterMovement()->bUseControllerDesiredRotation = false;//角色不朝控制器方向平滑转身
 	GetCharacterMovement()->RotationRate = FRotator(0.0f, 500.0f, 0.0f);
 
 	//下列参数可在蓝图中修改
@@ -57,17 +57,18 @@ AGPPlayerCharacter::AGPPlayerCharacter()
 	WeaponComponent = CreateDefaultSubobject<UGPWeaponComponent>(TEXT("WeaponComponent"));
 
 	//第一人称相机参数设置
-	FPCameraSettings.SpringArmRelativeLocation = FVector(15.0f, 6.0f, 73.0f);
+	FPCameraSettings.SpringArmRelativeLocation = FVector::ZeroVector;
 	FPCameraSettings.TargetArmLength = 0.0f;
-	FPCameraSettings.SocketOffset = FVector::ZeroVector;
+	FPCameraSettings.SocketOffset = FVector(0.0f, 0.0f, 13.0f);//相机位于模型眼镜位置
 	FPCameraSettings.FieldOfView = 90.0f;
-	FPCameraSettings.bOverrideControlRotationPitch = false;//不重置当前的俯仰角
+	FPCameraSettings.bOverrideControlRotationPitch = true;//进入第一人称时重置当前的俯仰角
+	FPCameraSettings.ControlRotationPitch = 0.0f;
 
 	//第三人称相机参数设置
-	TPCameraSettings.SpringArmRelativeLocation = FVector::ZeroVector;
-	TPCameraSettings.TargetArmLength = 400.0f;
-	TPCameraSettings.SocketOffset = FVector::ZeroVector;
-	TPCameraSettings.FieldOfView = 90.0f;
+	TPCameraSettings.SpringArmRelativeLocation = FVector(0.0f, 0.0f, 45.0f);
+	TPCameraSettings.TargetArmLength = 280.0f;
+	TPCameraSettings.SocketOffset = FVector(0.0f, 50.0f, 15.0f);
+	TPCameraSettings.FieldOfView = 75.0f;
 	TPCameraSettings.bOverrideControlRotationPitch = false;//不重置当前的俯仰角
 
 	//俯视角相机参数设置
@@ -83,8 +84,9 @@ void AGPPlayerCharacter::BeginPlay()
 {
 	Super::BeginPlay();
 
-	//应用当前默认相机参数
+	//获取当前相机的配置并应用实际的相机组件
 	ApplyCameraSettings(GetCameraSettingsForMode(CurrentCameraMode));
+	//根据当前模式更新角色旋转规则和控制器输入模式
 	UpdateCharacterRotationMode();
 	UpdateControllerInputMode();
 }
@@ -99,7 +101,7 @@ void AGPPlayerCharacter::Tick(float DeltaTime)
 		UpdateCameraTransition();
 	}
 
-	//俯视角在瞄准或射击时，角色朝鼠标世界目标点转身
+	//俯视角在瞄准或射击时，角色朝鼠标方向转身
 	if (CurrentCameraMode == EGPCameraMode::TopDown && (bIsAiming || bIsFiring))
 	{
 		UpdateTopDownAimRotation(DeltaTime);
@@ -136,12 +138,6 @@ void AGPPlayerCharacter::ToggleCameraMode()
 
 void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 {
-	if (!GetWorld())
-	{
-		UE_LOG(LogGP, Warning, TEXT("[%s] 无法切换模式"), *GetName());
-		return;
-	}
-
 	//已经处于目标模式时，不重复启动过渡
 	if (NewMode == CurrentCameraMode)
 	{
@@ -151,118 +147,112 @@ void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 	//储存当前模式
 	const EGPCameraMode OldMode = CurrentCameraMode;
 
-	//从当前相机的实际参数开始移动
+	//如果从第一人称切出，立刻显示头部并还原弹簧臂附着
+	if (OldMode == EGPCameraMode::FirstPerson)
+	{
+		GetMesh()->UnHideBoneByName(TEXT("head"));
+		CameraBoom->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepWorldTransform);
+		CameraBoom->SetRelativeRotation(FRotator::ZeroRotator);
+		CameraBoom->SetRelativeScale3D(FVector::OneVector);
+	}
+
+	//起点为当前相机的实际参数，终点为目标模式的参数
 	CamTransStartSettings = GetCurrentCameraSettings();
 	CamTransTargetSettings = GetCameraSettingsForMode(NewMode);
 
 	//获取当前控制器
 	AController* OwningController = GetController();
 
-	//关闭俯仰角过渡标记
-	bIsBlendingCtlPitch = false;
-
-	if (OwningController)
+	//目标模式要求覆盖Pitch
+	if (OwningController && CamTransTargetSettings.bOverrideControlRotationPitch)
 	{
-		CamTransStartCtlPitch = OwningController->GetControlRotation().Pitch;
-
-		CamTransTargetCtlPitch = CamTransStartCtlPitch;
-
-		//进入俯视角之前保存原始Pitch
-		if (NewMode == EGPCameraMode::TopDown && OldMode != EGPCameraMode::TopDown)
-		{
-			SavedNonTDCtlPitch = CamTransStartCtlPitch;
-			bHasSavedNonTDCtlPitch = true;
-		}
-
-		//目标模式明确要求覆盖Pitch
-		if (CamTransTargetSettings.bOverrideControlRotationPitch)
-		{
-			CamTransTargetCtlPitch = CamTransTargetSettings.ControlRotationPitch;
-
-			bIsBlendingCtlPitch = true;
-		}
-		//离开俯视角时恢复之前保存的Pitch
-		else if (OldMode == EGPCameraMode::TopDown && NewMode != EGPCameraMode::TopDown && bHasSavedNonTDCtlPitch)
-		{
-			CamTransTargetCtlPitch = SavedNonTDCtlPitch;
-			bIsBlendingCtlPitch = true;
-		}
+		//获取当前控制器的pitch并把设置好的目标pitch作为过渡终点
+		CamTransStartPitch = OwningController->GetControlRotation().Pitch;
+		CamTransTargetPitch = CamTransTargetSettings.ControlRotationPitch;
 	}
 
+	//更新当前模式
 	CurrentCameraMode = NewMode;
 
+	//更新角色旋转规则和控制器输入模式
 	UpdateCharacterRotationMode();
 	UpdateControllerInputMode();
 
-	// 零时长：立即应用，不启动过渡
+	//零时长：立即应用，不启动过渡
 	if (CameraTransitionDuration <= KINDA_SMALL_NUMBER)
 	{
 		ApplyCameraSettings(CamTransTargetSettings);
 
-		if (bIsBlendingCtlPitch && OwningController)
+		//如果需要设定Pitch
+		if (OwningController && CamTransTargetSettings.bOverrideControlRotationPitch)
 		{
 			FRotator ControlRotation = OwningController->GetControlRotation();
-			ControlRotation.Pitch = CamTransTargetCtlPitch;
+			ControlRotation.Pitch = FRotator::NormalizeAxis(CamTransTargetPitch);
 			OwningController->SetControlRotation(ControlRotation);
 		}
-
-		bIsBlendingCtlPitch = false;
 		bIsCameraToggling = false;
-
-		if (CurrentCameraMode != EGPCameraMode::TopDown)
-		{
-			bHasSavedNonTDCtlPitch = false;
-		}
 
 		return;
 	}
 
+	//记录过渡开始时间
 	CamTransStartTime = GetWorld()->GetTimeSeconds();
+	//打开开关，开始切换相机角度
 	bIsCameraToggling = true;
 }
 
+
 bool AGPPlayerCharacter::GetAimTargetLocation(FVector& OutAimPoint) const
 {
-	UWorld* World = GetWorld();
 
 	APlayerController* PlayerController = Cast<APlayerController>(GetController());
 
-	if (!World || !PlayerController) { return false; }
+	if (!PlayerController) { return false; }
 
+	//配置射线检测参数，开启复杂碰撞检测并忽略自身
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(GPPlayerAimTrace), true);
-
-	// 避免射线首先命中玩家自己的角色
 	QueryParams.AddIgnoredActor(this);
+
 
 	FVector TraceStart;
 	FVector TraceEnd;
 
 	if (CurrentCameraMode == EGPCameraMode::TopDown)
 	{
-		// 俯视角：从当前鼠标位置解算世界射线
+		//俯视角：从当前鼠标位置解算世界射线
 		FVector MouseWorldOrigin;
 		FVector MouseWorldDirection;
 
+		//获取鼠标射线的世界起点和方向
 		if (!PlayerController->DeprojectMousePositionToWorld(MouseWorldOrigin, MouseWorldDirection)) { return false; }
+		MouseWorldDirection = MouseWorldDirection.GetSafeNormal();
+		
+		//鼠标射线方向向量为零时，无法计算有效交点
+		if (MouseWorldDirection.IsNearlyZero()) { return false; }
 
-		TraceStart = MouseWorldOrigin;
-
-		TraceEnd = MouseWorldOrigin + MouseWorldDirection.GetSafeNormal() * 100000.0f;
-
-		FHitResult HitResult;
-
-		// 俯视角需要真正命中世界中的位置，例如地面、敌人或墙壁
-		if (World->LineTraceSingleByChannel(HitResult, TraceStart, TraceEnd, ECC_Visibility, QueryParams))
+		//直接使用当前武器枪口高度作为水平求交平面，无武器时回退到角色中心上方胸口近似高度。
+		float AimPlaneZ = GetActorLocation().Z + 25.0f;
+		FVector MuzzleLocation;
+		if (WeaponComponent && WeaponComponent->GetCurrentMuzzleLocation(MuzzleLocation))
 		{
-			OutAimPoint = HitResult.ImpactPoint;
-			return true;
+			AimPlaneZ = MuzzleLocation.Z;
 		}
 
-		// 没有命中有效世界目标时，不用远处的虚假位置瞄准
-		return false;
+		//鼠标射线接近平行水平面时，无法计算有效交点
+		if (FMath::IsNearlyZero(MouseWorldDirection.Z)) { return false; }
+
+		//计算鼠标射线与枪口水平面的交点距离
+		const float Distance = (AimPlaneZ - MouseWorldOrigin.Z) / MouseWorldDirection.Z;
+
+		// 交点必须位于射线前方
+		if (Distance <= 0.0f) { return false; }
+
+		OutAimPoint = MouseWorldOrigin + MouseWorldDirection * Distance;
+
+		return true;
 	}
 
-	// 第一人称 / 第三人称：从玩家视点沿屏幕中心方向 Trace
+	//第一人称/第三人称：从玩家视点沿屏幕中心方向Trace
 	FRotator ViewRotation;
 
 	PlayerController->GetPlayerViewPoint(TraceStart, ViewRotation);
@@ -271,13 +261,13 @@ bool AGPPlayerCharacter::GetAimTargetLocation(FVector& OutAimPoint) const
 
 	FHitResult HitResult;
 
-	if (World->LineTraceSingleByChannel(HitResult, TraceStart, TraceEnd, ECC_Visibility, QueryParams))
+	if (GetWorld()->LineTraceSingleByChannel(HitResult, TraceStart, TraceEnd, ECC_Visibility, QueryParams))
 	{
 		OutAimPoint = HitResult.ImpactPoint;
 	}
 	else
 	{
-		// 准星没有命中物体时，继续沿屏幕中心方向瞄准远处
+		//准星没有命中物体时，继续沿屏幕中心方向瞄准远处
 		OutAimPoint = TraceEnd;
 	}
 
@@ -320,6 +310,7 @@ void AGPPlayerCharacter::SetIsAiming(bool bNewIsAiming)
 
 FGPCameraModeSettings AGPPlayerCharacter::GetCameraSettingsForMode(EGPCameraMode Mode) const
 {
+	//返回对应视角相机参数
 	switch (Mode)
 	{
 	case EGPCameraMode::FirstPerson:
@@ -351,109 +342,87 @@ FGPCameraModeSettings AGPPlayerCharacter::GetCurrentCameraSettings() const
 
 void AGPPlayerCharacter::ApplyCameraSettings(const FGPCameraModeSettings& Settings)
 {
-	//相机移动到指定位置，直接应用相机参数
+	//应用相机参数
 	CameraBoom->SetRelativeLocation(Settings.SpringArmRelativeLocation);
 	CameraBoom->TargetArmLength = Settings.TargetArmLength;
 	CameraBoom->SocketOffset = Settings.SocketOffset;
 	FollowCamera->SetFieldOfView(Settings.FieldOfView);
+
+	if (CurrentCameraMode == EGPCameraMode::FirstPerson)
+	{
+		//摄像机吸附到颈部骨骼
+		CameraBoom->AttachToComponent(GetMesh(), FAttachmentTransformRules::SnapToTargetNotIncludingScale, TEXT("neck_01"));
+		//设置相机相对位置
+		CameraBoom->SetRelativeLocation(Settings.SpringArmRelativeLocation);
+		//第一人称隐藏头部
+		GetMesh()->HideBoneByName(TEXT("head"), EPhysBodyOp::PBO_None);
+	}
+	else
+	{
+		//摄像机吸附到角色根组件
+		CameraBoom->AttachToComponent(RootComponent, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+		CameraBoom->SetRelativeLocation(Settings.SpringArmRelativeLocation);
+	}
 }
 
 
 void AGPPlayerCharacter::UpdateCameraTransition()
 {
+	//获取当前控制器
+	AController* OwningController = GetController();
 
-	UWorld* World = GetWorld();
-
-	if (!World || !CameraBoom || !FollowCamera)
-	{
-		bIsCameraToggling = false;
-		bIsBlendingCtlPitch = false;
-		return;
-	}
-
-	// 处理过渡期间时长被改为零的情况
+	//处理过渡期间时长被改为零的情况
 	if (CameraTransitionDuration <= KINDA_SMALL_NUMBER)
 	{
 		ApplyCameraSettings(CamTransTargetSettings);
 
-		if (bIsBlendingCtlPitch)
-		{
-			if (AController* OwningController = GetController())
-			{
-				FRotator ControlRotation = OwningController->GetControlRotation();
-
-				ControlRotation.Pitch = CamTransTargetCtlPitch;
-				OwningController->SetControlRotation(ControlRotation);
-			}
-		}
-
-		bIsBlendingCtlPitch = false;
-		bIsCameraToggling = false;
-
-		if (CurrentCameraMode != EGPCameraMode::TopDown)
-		{
-			bHasSavedNonTDCtlPitch = false;
-		}
-
-		return;
-	}
-
-	const float ElapsedTime = World->GetTimeSeconds() - CamTransStartTime;
-
-	const float LinearAlpha = FMath::Clamp(ElapsedTime / CameraTransitionDuration, 0.0f, 1.0f);
-
-	const float Alpha = FMath::InterpEaseInOut(0.0f, 1.0f, LinearAlpha, 2.0f);
-
-	CameraBoom->SetRelativeLocation(
-		FMath::Lerp(CamTransStartSettings.SpringArmRelativeLocation, CamTransTargetSettings.SpringArmRelativeLocation, Alpha));
-
-	CameraBoom->TargetArmLength = FMath::Lerp(CamTransStartSettings.TargetArmLength, CamTransTargetSettings.TargetArmLength, Alpha);
-
-	CameraBoom->SocketOffset = FMath::Lerp(CamTransStartSettings.SocketOffset, CamTransTargetSettings.SocketOffset, Alpha);
-
-	FollowCamera->SetFieldOfView(
-		FMath::Lerp(CamTransStartSettings.FieldOfView, CamTransTargetSettings.FieldOfView, Alpha));
-
-	// Pitch 与相机参数使用同一条过渡曲线
-	if (bIsBlendingCtlPitch)
-	{
-		if (AController* OwningController = GetController())
+		//如果需要设定Pitch
+		if (OwningController && CamTransTargetSettings.bOverrideControlRotationPitch)
 		{
 			FRotator ControlRotation = OwningController->GetControlRotation();
-
-			ControlRotation.Pitch = FMath::Lerp(CamTransStartCtlPitch, CamTransTargetCtlPitch, Alpha);
-
+			ControlRotation.Pitch = FRotator::NormalizeAxis(CamTransTargetPitch);
 			OwningController->SetControlRotation(ControlRotation);
 		}
-		else
-		{
-			bIsBlendingCtlPitch = false;
-		}
+		bIsCameraToggling = false;
+		return;
+	}
+	//从过渡开始到现在经过的时间
+	const float ElapsedTime = GetWorld()->GetTimeSeconds() - CamTransStartTime;
+	//限制插值范围，防止越界
+	const float LinearAlpha = FMath::Clamp(ElapsedTime / CameraTransitionDuration, 0.0f, 1.0f);
+	//使用EaseInOut曲线平滑过渡
+	const float Alpha = FMath::InterpEaseInOut(0.0f, 1.0f, LinearAlpha, 2.0f);
+
+	//插值计算相机参数
+	CameraBoom->SetRelativeLocation(FMath::Lerp(CamTransStartSettings.SpringArmRelativeLocation, CamTransTargetSettings.SpringArmRelativeLocation, Alpha));
+	CameraBoom->TargetArmLength = FMath::Lerp(CamTransStartSettings.TargetArmLength, CamTransTargetSettings.TargetArmLength, Alpha);
+	CameraBoom->SocketOffset = FMath::Lerp(CamTransStartSettings.SocketOffset, CamTransTargetSettings.SocketOffset, Alpha);
+	FollowCamera->SetFieldOfView(FMath::Lerp(CamTransStartSettings.FieldOfView, CamTransTargetSettings.FieldOfView, Alpha));
+
+	//Pitch与相机参数使用同一条过渡曲线
+	if (OwningController && CamTransTargetSettings.bOverrideControlRotationPitch)
+	{
+		FRotator ControlRotation = OwningController->GetControlRotation();
+
+		//计算两个角度之间的最短旋转距离，避免跨越角度边界时绕远路
+		const float PitchDelta = FMath::FindDeltaAngleDegrees(CamTransStartPitch, CamTransTargetPitch);
+		ControlRotation.Pitch = FRotator::NormalizeAxis(CamTransStartPitch + PitchDelta * Alpha);
+		OwningController->SetControlRotation(ControlRotation);
+
 	}
 
+	//过渡完成时，应用最终的相机参数和Pitch
 	if (LinearAlpha >= 1.0f)
 	{
 		ApplyCameraSettings(CamTransTargetSettings);
 
-		if (bIsBlendingCtlPitch)
+		if (OwningController && CamTransTargetSettings.bOverrideControlRotationPitch)
 		{
-			if (AController* OwningController = GetController())
-			{
-				FRotator ControlRotation = OwningController->GetControlRotation();
-
-				ControlRotation.Pitch = CamTransTargetCtlPitch;
-				OwningController->SetControlRotation(ControlRotation);
-			}
+			FRotator ControlRotation = OwningController->GetControlRotation();
+			ControlRotation.Pitch = FRotator::NormalizeAxis(CamTransTargetPitch);
+			OwningController->SetControlRotation(ControlRotation);
 		}
-
-		bIsBlendingCtlPitch = false;
 		bIsCameraToggling = false;
-
-		// 离开俯视角后，原有 Pitch 已恢复，可以清理保存值
-		if (CurrentCameraMode != EGPCameraMode::TopDown)
-		{
-			bHasSavedNonTDCtlPitch = false;
-		}
 	}
 }
 
@@ -469,34 +438,31 @@ void AGPPlayerCharacter::UpdateCharacterRotationMode()
 	{
 	case EGPCameraMode::FirstPerson:
 
-		// 第一人称始终朝控制器的水平瞄准方向
+		//第一人称角色始终跟随鼠标方向旋转
 		bUseControllerRotationYaw = true;
-
 		GetCharacterMovement()->bOrientRotationToMovement = false;
 		GetCharacterMovement()->bUseControllerDesiredRotation = false;
+
 		break;
 
 	case EGPCameraMode::ThirdPerson:
 
-		// 第三人称本体不直接跟随控制器 Yaw
+		//第三人称本体不直接跟随控制器 Yaw
 		bUseControllerRotationYaw = false;
 
-		// 自由移动时朝移动方向转身
-		GetCharacterMovement()->bOrientRotationToMovement =
-			!bShouldFaceAimDirection;
+		//自由移动时朝移动方向转身
+		GetCharacterMovement()->bOrientRotationToMovement = !bShouldFaceAimDirection;
 
-		// 瞄准或射击时平滑朝控制器的 Yaw 转身
-		GetCharacterMovement()->bUseControllerDesiredRotation =
-			bShouldFaceAimDirection;
+		//瞄准或射击时平滑朝控制器的 Yaw 转身
+		GetCharacterMovement()->bUseControllerDesiredRotation = bShouldFaceAimDirection;
 		break;
 
 	case EGPCameraMode::TopDown:
 
-		// 俯视角始终使用自定义鼠标目标旋转逻辑
+		//俯视角始终使用自定义鼠标目标旋转逻辑
 		bUseControllerRotationYaw = false;
 
-		GetCharacterMovement()->bOrientRotationToMovement =
-			!bShouldFaceAimDirection;
+		GetCharacterMovement()->bOrientRotationToMovement = !bShouldFaceAimDirection;
 
 		GetCharacterMovement()->bUseControllerDesiredRotation = false;
 		break;
@@ -510,7 +476,7 @@ void AGPPlayerCharacter::UpdateControllerInputMode()
 {
 	if (AGPPlayerController* PlayerController = Cast<AGPPlayerController>(GetController()))
 	{
-		PlayerController->SetTopDownCursorMode(CurrentCameraMode == EGPCameraMode::TopDown);
+		PlayerController->SetTopDownCursorMode(IsTopDownCameraMode());
 	}
 }
 
@@ -518,12 +484,12 @@ void AGPPlayerCharacter::UpdateTopDownAimRotation(float DeltaTime)
 {
 	FVector AimPoint;
 
-	// 鼠标没有有效的世界目标点时，不执行转身
+	//鼠标没有有效的世界目标点时，不执行转身
 	if (!GetAimTargetLocation(AimPoint)) { return; }
 
 	FVector Direction = AimPoint - GetActorLocation();
 
-	// 地面角色只需要水平旋转
+	//地面角色只需要水平旋转
 	Direction.Z = 0.0f;
 
 	if (Direction.IsNearlyZero())

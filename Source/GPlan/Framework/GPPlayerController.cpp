@@ -179,7 +179,7 @@ void AGPPlayerController::SetTopDownCursorMode(bool bEnable)
 
 	if (bEnable)
 	{
-		// 俯视角需要可见、可移动的鼠标指针
+		//俯视角需要可见、可移动的鼠标指针
 		FInputModeGameAndUI InputMode;
 
 		InputMode.SetHideCursorDuringCapture(false);
@@ -189,7 +189,7 @@ void AGPPlayerController::SetTopDownCursorMode(bool bEnable)
 	}
 	else
 	{
-		// 第一、第三人称继续使用常规游戏输入
+		//第一、第三人称继续使用常规游戏输入
 		FInputModeGameOnly InputMode;
 		SetInputMode(InputMode);
 	}

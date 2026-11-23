@@ -8,8 +8,7 @@
 #include "GPPlayerCharacter.generated.h"
 
 
-class USpringArmComponent;
-class UCameraComponent;
+
 class UGPWeaponComponent;
 
 //相机模式枚举
@@ -27,23 +26,23 @@ struct GPLAN_API FGPCameraModeSettings
 {
 	GENERATED_BODY()
 
-	/** 弹簧臂起点相对于角色根组件的位置 */
+	/** 弹簧臂起点位置 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera")
 	FVector SpringArmRelativeLocation = FVector::ZeroVector;
 
-	/** 相机与弹簧臂起点之间的距离 */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera", meta = (ClampMin = "0.0"))
+	/** 弹簧臂的长度 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera")
 	float TargetArmLength = 0.0f;
 
-	/** 相机相对于弹簧臂末端的偏移 */
+	/** 弹簧臂末端位置 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera")
 	FVector SocketOffset = FVector::ZeroVector;
 
 	/** 相机视野角度FOV */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera", meta = (ClampMin = "1.0", ClampMax = "179.0"))
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera", meta = (ClampMin = "60.0", ClampMax = "110.0"))
 	float FieldOfView = 90.0f;
 
-	/** 是否在进入该模式时平滑调整控制器的Pitch */
+	/** 是否需要覆盖控制器的Pitch */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera")
 	bool bOverrideControlRotationPitch = false;
 
@@ -68,7 +67,12 @@ public:
 	FORCEINLINE class UCameraComponent* GetFollowCamera() const { return FollowCamera; }
 
 	/** 当前是否处于俯视角 */
+	UFUNCTION(BlueprintPure, Category = "Camera")
 	FORCEINLINE bool IsTopDownCameraMode() const { return CurrentCameraMode == EGPCameraMode::TopDown; }
+
+	/** 获取当前瞄准状态，供动画蓝图读取 */
+	UFUNCTION(BlueprintPure, Category = "Combat")
+	FORCEINLINE bool IsAiming() const { return bIsAiming; }
 
 	/** 获取世界瞄准点，俯视角使用鼠标位置射线。 */
 	bool GetAimTargetLocation(FVector& OutAimPoint) const;
@@ -77,7 +81,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Camera")
 	void ToggleCameraMode();
 
-	/** 指定相机模式 */
+	/** 应用相机模式 */
 	UFUNCTION(BlueprintCallable, Category = "Camera")
 	void SetCameraMode(EGPCameraMode NewMode);
 
@@ -170,20 +174,12 @@ private:
 	float CamTransStartTime = 0.0f;
 
 	//------控制器Pitch过渡数据------
-
-	//当前是否正在过渡控制器的Pitch
-	bool bIsBlendingCtlPitch = false;
+	
 	//过渡开始的控制器Pitch
-	float CamTransStartCtlPitch = 0.0f;
+	float CamTransStartPitch = 0.0f;
 	//过渡目标点的控制器Pitch
-	float CamTransTargetCtlPitch = 0.0f;
+	float CamTransTargetPitch = 0.0f;
 
-	//------进入俯视角前保存的Pitch------
-
-	//保存进入俯视角前的Pitch
-	float SavedNonTDCtlPitch = 0.0f;
-	//当前是否已经保存过进入俯视角前的Pitch
-	bool bHasSavedNonTDCtlPitch = false;
 
 };
 

@@ -37,6 +37,9 @@ public:
     void StartFire();
     void StopFire();
 
+    /** 获取当前武器枪口位置，无武器时返回 false */
+    bool GetCurrentMuzzleLocation(FVector& OutMuzzleLocation) const;
+
     /** 给外部（UI/调试）读当前武器 */
     FORCEINLINE AGPWeaponBase* GetCurrentWeapon() const { return CurrentWeapon; }
 

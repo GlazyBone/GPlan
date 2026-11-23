@@ -23,6 +23,8 @@ public:
 protected:
 	virtual void BeginPlay() override;
 
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
 protected:
 	/** 武器模型 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Weapon")
@@ -55,9 +57,6 @@ protected:
 	//内部状态
 	FTimerHandle FireTimerHandle;//开火计时器
 
-	//获取枪口位置
-	FVector GetMuzzleLocation() const;
-
 	//获取瞄准方向
 	FRotator GetAimRotation() const;
 
@@ -75,6 +74,9 @@ public:
 	/** 停止开火（松开左键调用） */
 	UFUNCTION(BlueprintCallable, Category = "Weapon")
 	virtual void StopFire();
+
+	//获取枪口位置
+	FVector GetMuzzleLocation() const;
 
 	/** 获取武器骨骼网格体指针 */
 	FORCEINLINE USkeletalMeshComponent* GetWeaponMesh() const { return WeaponMesh; }
