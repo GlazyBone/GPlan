@@ -42,13 +42,6 @@ struct GPLAN_API FGPCameraModeSettings
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera", meta = (ClampMin = "60.0", ClampMax = "110.0"))
 	float FieldOfView = 90.0f;
 
-	/** 是否需要覆盖控制器的Pitch */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera")
-	bool bOverrideControlRotationPitch = false;
-
-	/** 进入该模式时的目标俯仰角，仅在启用覆盖时使用 */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Camera", meta = (ClampMin = "-89.0", ClampMax = "89.0", EditCondition = "bOverrideControlRotationPitch"))
-	float ControlRotationPitch = -60.0f;
 };
 
 UCLASS()
@@ -156,7 +149,6 @@ private:
 	void UpdateCameraTransition();
 
 	//------状态标记------
-
 	//相机是否正在切换
 	bool bIsCameraToggling = false;
 	//当前是否处于瞄准状态
@@ -165,7 +157,6 @@ private:
 	bool bIsFiring = false;
 
 	//------相机过渡相关数据------
-
 	//相机过渡开始点的参数
 	FGPCameraModeSettings CamTransStartSettings;
 	//相机过渡目标点的参数
@@ -173,13 +164,11 @@ private:
 	//相机过渡开始时间
 	float CamTransStartTime = 0.0f;
 
-	//------控制器Pitch过渡数据------
-	
-	//过渡开始的控制器Pitch
-	float CamTransStartPitch = 0.0f;
-	//过渡目标点的控制器Pitch
-	float CamTransTargetPitch = 0.0f;
-
+	//------控制器旋转过渡数据------
+	//过渡开始的控制器旋转
+	FRotator CamTransStartCtlRot = FRotator::ZeroRotator;
+	//过渡目标点的控制器旋转
+	FRotator CamTransTargetCtlRot = FRotator::ZeroRotator;
 
 };
 
