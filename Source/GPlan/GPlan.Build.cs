@@ -1,4 +1,4 @@
-﻿//Copyright GPlan Project. All Rights Reserved.
+﻿ //Copyright GPlan Project. All Rights Reserved.
 
 using UnrealBuildTool;
 
@@ -9,6 +9,8 @@ public class GPlan : ModuleRules
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "Niagara" });
+        //加入Gas模块
+        PublicDependencyModuleNames.AddRange(new string[] { "GameplayAbilities", "GameplayTags", "GameplayTasks" });
 
         //允许项目内所有子文件夹直接引用根目录的头文件
         PublicIncludePaths.Add(ModuleDirectory);
