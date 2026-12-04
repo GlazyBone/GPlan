@@ -56,8 +56,9 @@ void AGPProjectile::BeginPlay()
 {
 	Super::BeginPlay();
 
-	//忽略所属武器，避免子弹从枪口生成时撞到自己的武器
+	//忽略所属武器和开火者，避免子弹从枪口生成时产生误碰撞
 	BulletCollision->IgnoreActorWhenMoving(GetOwner(), true);
+	BulletCollision->IgnoreActorWhenMoving(GetInstigator(), true);
 
 	//注册碰撞回调
 	BulletCollision->OnComponentHit.AddDynamic(this, &AGPProjectile::OnHit);
