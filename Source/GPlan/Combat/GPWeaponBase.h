@@ -78,6 +78,13 @@ public:
 	//获取枪口位置
 	FVector GetMuzzleLocation() const;
 
+	/** 按指定世界位置和方向生成一颗弹丸，开火表现由调用方处理。 */
+	UFUNCTION(BlueprintCallable, Category = "Weapon")
+	AGPProjectile* SpawnProjectileAt(FVector InLocation, FVector InDirection, float InDamage);
+
+	/** 单颗弹丸的基础伤害，供技能复用当前武器配置。 */
+	float GetBaseDamage() const { return BaseDamage; }
+
 	/** 获取武器骨骼网格体指针 */
 	FORCEINLINE USkeletalMeshComponent* GetWeaponMesh() const { return WeaponMesh; }
 

@@ -10,47 +10,54 @@
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimMontage.h"
 #include "Engine/World.h"
+#include "AbilitySystem/GPAttributeSet.h"
+#include "AbilitySystemComponent.h"
+#include "Components/WidgetComponent.h"
+#include "UI/GPHealthBarWidget.h"
 
 AGPEnemyDummy::AGPEnemyDummy()
 {
-	//关闭每帧调用
 	PrimaryActorTick.bCanEverTick = false;
-
-	//由胶囊体负责受击碰撞，mesh设置为无碰撞
 	GetMesh()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	HealthBarWidgetComponent = CreateDefaultSubobject<UWidgetComponent>(TEXT("HealthBarWidget"));
+	HealthBarWidgetComponent->SetupAttachment(RootComponent);
+	HealthBarWidgetComponent->SetWidgetSpace(EWidgetSpace::Screen);
+	HealthBarWidgetComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	HealthBarWidgetComponent->SetDrawSize(FVector2D(180.0f, 24.0f));
 
-	//添加血量组件
+	// 保留旧组件对象以兼容既有蓝图，但 GAS-02 不订阅或调用其旧扣血/死亡事件。
 	HealthComponent = CreateDefaultSubobject<UGPHealthComponent>(TEXT("HealthComponent"));
-
+	HealthComponent->SetDamageHandlingEnabled(false);
+	AbilitySystemComponent = CreateDefaultSubobject<UAbilitySystemComponent>(TEXT("AbilitySystemComponent"));
+	AbilitySystemComponent->SetIsReplicated(true);
+	AbilitySystemComponent->SetReplicationMode(EGameplayEffectReplicationMode::Mixed);
+	AttributeSet = CreateDefaultSubobject<UGPAttributeSet>(TEXT("AttributeSet"));
 }
 
 void AGPEnemyDummy::BeginPlay()
 {
 	Super::BeginPlay();
-
-	//如果没有血量组件则直接返回
-	if (!HealthComponent)
+	InitializeAbilityActorInfo(this, AbilitySystemComponent, AttributeSet);
+	HealthBarWidgetComponent->SetRelativeLocation(HealthBarOffset);
+	HealthBarWidgetComponent->SetWidgetClass(HealthBarWidgetClass);
+	if (UGPHealthBarWidget* HealthBarWidget = Cast<UGPHealthBarWidget>(HealthBarWidgetComponent->GetUserWidgetObject()))
 	{
-		UE_LOG(LogGP, Error, TEXT("[%s] HealthComponent 不存在"), *GetName());
-		return;
+		HealthBarWidget->SetTargetCharacter(this);
 	}
-
-	//订阅血量组件的死亡事件
-	HealthComponent->OnDeath.AddDynamic(this, &AGPEnemyDummy::EnemyDead);
-
 }
 
-void AGPEnemyDummy::EnemyDead(AActor* DamageCauser)
+void AGPEnemyDummy::OnDeathStarted(AActor* DamageInstigator, AActor* DamageCauser)
 {
-	//停止角色移动
-	GetCharacterMovement()->StopMovementImmediately();
-	GetCharacterMovement()->DisableMovement();
-
-	//死亡后关闭碰撞
+	Super::OnDeathStarted(DamageInstigator, DamageCauser);
+	HealthBarWidgetComponent->SetVisibility(false, true);
+	if (GetCharacterMovement())
+	{
+		GetCharacterMovement()->StopMovementImmediately();
+		GetCharacterMovement()->DisableMovement();
+	}
 	SetActorEnableCollision(false);
 
-	//如果配置了死亡动画，则播放
-	if (DeathMontage)
+	if (DeathMontage && GetMesh())
 	{
 		if (UAnimInstance* AnimInstance = GetMesh()->GetAnimInstance())
 		{
@@ -58,7 +65,6 @@ void AGPEnemyDummy::EnemyDead(AActor* DamageCauser)
 		}
 	}
 
-	//向GameMode上报死亡
 	if (HasAuthority())
 	{
 		if (UWorld* World = GetWorld())
@@ -69,14 +75,9 @@ void AGPEnemyDummy::EnemyDead(AActor* DamageCauser)
 			}
 			else
 			{
-				UE_LOG(LogGP, Warning, TEXT("[%s] 未找到有效的 AGPGameMode"), *GetName());
+				UE_LOG(LogGP, Warning, TEXT("[%s] 未找到有效的 AGPGameMode"), *GetNameSafe(this));
 			}
 		}
+		SetLifeSpan(2.0f);
 	}
-
-	//2秒后销毁
-	SetLifeSpan(2.0f);
 }
-
-
-

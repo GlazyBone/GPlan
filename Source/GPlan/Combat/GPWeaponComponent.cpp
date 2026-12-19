@@ -7,6 +7,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
 #include "GPlan.h"
+#include "Characters/GPCharacterBase.h"
 
 UGPWeaponComponent::UGPWeaponComponent()
 {
@@ -26,6 +27,7 @@ void UGPWeaponComponent::BeginPlay()
 
 void UGPWeaponComponent::StartFire()
 {
+	if (const AGPCharacterBase* Character = Cast<AGPCharacterBase>(GetOwner()); Character && Character->IsDead()) { return; }
 	if (CurrentWeapon)
 	{
 		CurrentWeapon->StartFire();

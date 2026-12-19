@@ -6,18 +6,22 @@
 
 namespace GPGameplayTags
 {
-	//伤害传输（SetByCaller）
+	//造成的伤害
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(Data_Damage)
-
-	//技能标识与冷却
+	//闪避技能
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(Ability_Dodge)
+	//闪避冷却
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(Cooldown_Dodge)
+	//360度环形弹幕技能
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(Ability_RadialBurst)
+	//环形弹幕冷却
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(Cooldown_RadialBurst)
-
-	//战斗与生存状态
+	//已死亡状态
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(State_Dead)
+	//无敌状态（免疫伤害）
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(State_Invulnerable)
+	//正在闪避
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(State_Dodging)
+	//正在释放环形弹幕
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(State_RadialBursting)
 }

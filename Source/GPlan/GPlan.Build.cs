@@ -10,7 +10,7 @@ public class GPlan : ModuleRules
 
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "Niagara" });
         //加入Gas模块
-        PublicDependencyModuleNames.AddRange(new string[] { "GameplayAbilities", "GameplayTags", "GameplayTasks" });
+        PublicDependencyModuleNames.AddRange(new string[] { "GameplayAbilities", "GameplayTags", "GameplayTasks", "UMG" });
 
         //允许项目内所有子文件夹直接引用根目录的头文件
         PublicIncludePaths.Add(ModuleDirectory);

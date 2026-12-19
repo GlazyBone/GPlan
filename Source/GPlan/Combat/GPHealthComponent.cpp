@@ -15,6 +15,7 @@ UGPHealthComponent::UGPHealthComponent()
 void UGPHealthComponent::BeginPlay()
 {
 	Super::BeginPlay();
+	if (!bDamageHandlingEnabled) { return; }
 	CurrentHP = MaxHP;
 	if(AActor* Owner = GetOwner())
 	{

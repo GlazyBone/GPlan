@@ -20,6 +20,9 @@ class GPLAN_API UGPHealthComponent : public UActorComponent
 public:
 	UGPHealthComponent();
 
+	/** 迁移至其他血量系统的角色可关闭旧版 AnyDamage 扣血入口。 */
+	void SetDamageHandlingEnabled(bool bEnabled) { bDamageHandlingEnabled = bEnabled; }
+
 	//属性配置
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "HP")
 	float MaxHP = 100.0f;//最大血量
@@ -51,5 +54,6 @@ protected:
 
 private:
 	bool bIsDead = false;//判断对象是否死亡
+	bool bDamageHandlingEnabled = true;
 
 };

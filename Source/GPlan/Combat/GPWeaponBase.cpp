@@ -148,28 +148,11 @@ void AGPWeaponBase::FireOnce()
 		ShotDirection = ShotDirection.GetSafeNormal();
 	}
 
-	//方向向量转换为旋转角度，供子弹使用
-	const FRotator SpawnRotation = ShotDirection.Rotation();
-
-	//配置子弹的生成参数
-	FActorSpawnParameters SpawnParams;
-	SpawnParams.Owner = this;
-	SpawnParams.Instigator = Cast<APawn>(GetOwner());
-
-	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-
-	//生成子弹 Actor
-	AGPProjectile* Projectile = GetWorld()->SpawnActor<AGPProjectile>(ProjectileClass, SpawnLocation, SpawnRotation, SpawnParams);
-
-	//检查生成结果
-	if (!Projectile)
+	//普通开火与技能共用生成入口，表现仍只由普通开火调用侧播放。
+	if (!SpawnProjectileAt(SpawnLocation, ShotDirection, BaseDamage))
 	{
-		UE_LOG(LogGP, Warning, TEXT("[%s] 子弹生成失败"), *GetName());
 		return;
 	}
-
-	//向子弹注入武器伤害
-	Projectile->InitProjectile(BaseDamage);
 
 	//获取枪口世界变换，用于播放枪口音效和特效
 	FTransform MuzzleTransform = GetActorTransform();
@@ -192,6 +175,20 @@ void AGPWeaponBase::FireOnce()
 			MuzzleTransform.Rotator(), FVector::OneVector, true, true, ENCPoolMethod::None, true);
 	}
 
+}
+
+AGPProjectile* AGPWeaponBase::SpawnProjectileAt(FVector InLocation, FVector InDirection, float InDamage)
+{
+	if (!GetWorld() || !ProjectileClass || InDirection.IsNearlyZero()) { return nullptr; }
+
+	AGPProjectile* Projectile = GetWorld()->SpawnActorDeferred<AGPProjectile>(
+		ProjectileClass, FTransform(InDirection.Rotation(), InLocation), this, Cast<APawn>(GetOwner()),
+		ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+	if (!Projectile) { return nullptr; }
+
+	Projectile->InitProjectile(InDamage);
+	UGameplayStatics::FinishSpawningActor(Projectile, Projectile->GetActorTransform());
+	return IsValid(Projectile) ? Projectile : nullptr;
 }
 
 

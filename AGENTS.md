@@ -1,5 +1,12 @@
 # GPlan — Agent 速查
 
+## 从哪开始
+- 本机文件存放：Codex 自行生成的临时脚本、中间资料、下载、导出和可指定位置的日志放到 `W:\AI_Workspace\Codex\GPlan\` 下，按需建子目录。可控的临时目录只对当前命令设置。项目源码、正式文档和资产留在仓库；UE、系统及工具要求的构建目录和缓存遵循其约束。不要改全局环境变量或自动迁移旧文件。
+- 先读 [当前进度](Docs/Progress.md) 的“下一步”，用 `git status --short` 区分已有改动与本次任务。只读相关源码、[架构](Docs/Architecture.md) 对应小节和[阶段二任务](Docs/Systems/GAS.md) 中指定编号。无需重读外部旧方案、整个 Content 或构建产物。
+- 规划窗口负责方案、类骨架与验收条件，实施窗口按任务编号接手。一次只让一个窗口写同一工作区。用户只讨论方案时不改文件，明确要求实现时直接建类、修改、编译和检查。
+- 一次完成一个可验证行为，保留用户在工作区的实现。不顺手重构相机、动画或其他系统。用户未要求时不提交、不回退、不覆盖现有改动。
+- 完成后更新进度中的证据和下一步。交接时简述调用链、关键选择、编译结果、具体蓝图配置和复测步骤。分别标明“已编译”“待配置”“PIE 已验证”。从未运行过的行为不能标为通过。
+
 ## 构建与运行
 - **引擎**：Unreal Engine 5.5（`.uproject` 中 `"EngineAssociation": "5.5"`）
 - **打开编辑器**：双击 `GPlan.uproject`
@@ -7,12 +14,12 @@
 - **Live Coding**：可用（见 `.cursor/rules/unreal-live-coding.mdc`）；增删 `UPROPERTY` / `UFUNCTION` / `UCLASS` 等反射项需完整编译
 
 ## 模块结构
-- 单一 Runtime 模块：`Source/GPlan/`（`GPlan.Build.cs`）；源码扁平放置，无 `Public/`、`Private/` 拆分
+- 单一 Runtime 模块 `Source/GPlan/`，按 `Framework/`、`Characters/`、`Combat/`、`AbilitySystem/` 分目录，无 `Public/`、`Private/` 拆分
 - Target：`GPlan.Target.cs`（Game）、`GPlanEditor.Target.cs`（Editor）；`BuildSettingsVersion.V5`，`IncludeOrderVersion.Unreal5_5`
 - `PCHUsage = UseExplicitOrSharedPCHs`
-- 当前 Public 依赖：`Core`、`CoreUObject`、`Engine`、`InputCore`、`EnhancedInput`
+- 当前 Public 依赖见 [GPlan.Build.cs](Source/GPlan/GPlan.Build.cs)，含 `Core`、`CoreUObject`、`Engine`、`InputCore`、`EnhancedInput`、`Niagara`、`GameplayAbilities`、`GameplayTags`、`GameplayTasks`
 - `.uproject` 已启用插件：`GameplayAbilities`、`ModelingToolsEditorMode`（仅 Editor）
-- **注意**：`GameplayAbilities` 尚未写入 `GPlan.Build.cs`；真正使用 GAS API 前必须先加模块依赖，再写代码
+- 模块根目录已加入 include 路径，跨目录用 `"Characters/GPCharacterBase.h"` 这样的相对路径。
 
 ## 核心约定（详见 `.cursor/rules/project-conventions.mdc`）
 | 项 | 约定 |
@@ -22,12 +29,12 @@
 | **API 宏** | 跨模块导出的 `UCLASS` 使用 `GPLAN_API` |
 | **bool** | `b` 前缀（`bIsDead`） |
 | **输入回调** | `Input_` 前缀（`Input_Move`、`Input_Jump`） |
-| **动态委托** | `FOn…Sign`（`FOnHPChangedSign`、`FOnDeathSign`） |
+| **动态委托** | 新类型用 `FOn…Sign`。保留已有 `FOnCharacterHPChanged`、`FOnDeath` 等名称和蓝图绑定 |
 | **UPROPERTY Category** | 简短英文（`Camera`、`Input`、`HP`、`Bullet`） |
 | **日志** | 仅用 `LogGP`（`UE_LOG(LogGP, Display, ...)`） |
 
 ## C++ / UE 习惯
-- Header：`#pragma once` → include → 前向声明 → `*.generated.h`（必须最后）
+- Header：`#pragma once` → 必要 include → `*.generated.h`（最后一个 include）→ 前向声明 → 类型定义
 - 实现文件先 include 对应 `.h`；构造函数用 `CreateDefaultSubobject` + `SetupAttachment`
 - 子对象：`VisibleAnywhere, BlueprintReadOnly` + `meta=(AllowPrivateAccess="true")`（私有/受限成员）
 - 可调数值：`EditDefaultsOnly`；只读状态：`VisibleAnywhere` + `BlueprintReadOnly`
@@ -36,12 +43,20 @@
 - 对外事件：`DECLARE_DYNAMIC_MULTICAST_DELEGATE_*` + `BlueprintAssignable`
 - 网格 / 动画蓝图等资产在 Blueprint 指定，C++ 不硬编码 `/Game/...` 路径
 
+### 沿用现有源码风格
+- 新 C++ 文件保留项目版权头，按 `.editorconfig` 用 UTF-8 BOM、CRLF。函数和多行分支的大括号另起一行，缩进跟随相邻代码。短保护分支可写 `if (!Actor) { return; }`。
+- 按输入资产、组件、可调参数、运行时状态、回调分组。用中文 `/** ... */` 说明属性用途、单位和接口约束，用 `//` 解释特殊分支的原因，例如俯视角贴身瞄准的回退条件。
+- 反射对象成员用 `UPROPERTY` 配合 `TObjectPtr`，可配置类用 `TSubclassOf`。只读查询加 `const`，小型 getter 可内联。布尔查询可用 `IsAiming()`，输入/输出参数沿用 `InDamage`、`OutAimPoint`。
+- 可调值就地初始化，按需加 `ClampMin` 等编辑器限制，运行时再用 `FMath` 检查范围。周期逻辑优先沿用 Timer，停火、死亡、退出时清理。持续按键覆盖松开与取消。
+- 事件先更新状态再广播，重复绑定、重复死亡要防重。日志带 `GetNameSafe`、伤害来源或数值，避免逐帧输出。保留现有蓝图可见名称、挂点和默认子对象名称。
+
 ## 架构职责
 - `AGPGameMode`：模式入口
 - `AGPPlayerCharacter`：Pawn / 相机 / 移动（**不**绑主输入）
 - `AGPPlayerController`：Enhanced Input 绑定与 `Input_*` 回调
-- `UGPHealthComponent`：血量与伤害事件
-- `AGPProjectile`：投射物
+- `AGPWeaponBase` / `UGPWeaponComponent`：武器开火与持有。普通射击留在武器层
+- `AGPProjectile`：命中和投递伤害。`UGPHealthComponent` 是迁移前 Dummy 的旧血量路径
+- GAS 目标：玩家由 `AGPPlayerState` 持有 ASC，敌人自持。沿用 `UGPAttributeSet`，伤害经 `Data.Damage` 结算；`AGPCharacterBase` 负责死亡。一个目标只允许一条扣血路径
 
 ## 新增依赖
 1. 改 `Source/GPlan/GPlan.Build.cs`（`PublicDependencyModuleNames` / `PrivateDependencyModuleNames`）

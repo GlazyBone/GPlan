@@ -9,7 +9,13 @@
 
 class UInputMappingContext;
 class UInputAction;
+class UUserWidget;
+class UGPHealthBarWidget;
+class UGPMatchResultWidget;
+class AGPGameMode;
+class AGPCharacterBase;
 struct FInputActionValue;
+struct FGameplayTag;
 
 UCLASS()
 class GPLAN_API AGPPlayerController : public APlayerController
@@ -21,7 +27,55 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void OnRep_PlayerState() override;
 	virtual void SetupInputComponent() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+public:
+	/** GAS 初始化完成时由玩家 Pawn 调用，确保晚于接管的血条读到有效属性。 */
+	void RefreshPlayerHealthBar();
+
+	/** 按当前移动输入闪避。无输入时第一、三人称沿镜头水平前向，俯视角沿角色前向。 */
+	FVector GetDodgeDirection() const;
+
+protected:
+	void HandlePawnChanged(APawn* InPawn);
+	void UpdatePlayerHealthBar(AGPCharacterBase* InCharacter);
+	void RebuildSkillBar();
+
+	/** OnMatchEnded 是动态委托，回调必须注册到 UE 反射系统。 */
+	UFUNCTION()
+	void HandleMatchEnded(bool bWon, int32 FinalKills);
+	void ShowMatchResult(bool bWon, int32 FinalKills);
+	UFUNCTION()
+	void RequestRestart();
+	void Input_Restart();
+
+	/** 玩家 HUD 血条 Widget Blueprint 类。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "UI")
+	TSubclassOf<UGPHealthBarWidget> PlayerHealthBarClass;
+
+	/** 当前控制器复用的玩家血条实例。 */
+	UPROPERTY(Transient)
+	TObjectPtr<UGPHealthBarWidget> PlayerHealthBar;
+
+	/** 本地技能栏，内部可放置多个配置不同冷却标签的控件。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "UI")
+	TSubclassOf<UUserWidget> SkillBarClass;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UUserWidget> SkillBar;
+
+	/** 单局结算面板蓝图类。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "UI")
+	TSubclassOf<UGPMatchResultWidget> MatchResultWidgetClass;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UGPMatchResultWidget> MatchResultWidget;
+
+	TWeakObjectPtr<AGPGameMode> BoundGameMode;
+	bool bMatchEnded = false;
+	bool bRestarting = false;
 
 	//---输入资产配置---//
 	/** 输入上下文映射IMC */
@@ -48,11 +102,25 @@ protected:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = Input)
 	TObjectPtr<UInputAction> FireAction;
 
+	/** 环射输入，每次按下只请求激活一次。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = Input)
+	TObjectPtr<UInputAction> RadialBurstAction = nullptr;
+
+	/** 闪避输入，每次按下只请求激活一次。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = Input)
+	TObjectPtr<UInputAction> DodgeAction = nullptr;
+
 	/** 切换相机IA */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = Input)
 	TObjectPtr<UInputAction> ToggleCameraAction = nullptr;
 
+	/** 结算后重载当前单机关卡的输入。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = Input)
+	TObjectPtr<UInputAction> RestartAction = nullptr;
+
 private:
+	void TryActivatePlayerAbility(const FGameplayTag& AbilityTag);
+
 	//---输入回调函数（触发时自动调用）---//
 	void Input_Move(const FInputActionValue& Value);
 	void Input_Look(const FInputActionValue& Value);
@@ -63,6 +131,8 @@ private:
 	void Input_StartFire();
 	void Input_StopFire();
 	void Input_ToggleCamera();
+	void Input_RadialBurst();
+	void Input_Dodge();
 
 public:
 	//根据相机模式切换鼠标光标与输入模式

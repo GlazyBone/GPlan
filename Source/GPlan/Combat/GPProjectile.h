@@ -9,6 +9,7 @@
 class USphereComponent;
 class UStaticMeshComponent;
 class UProjectileMovementComponent;
+class UGameplayEffect;
 UCLASS()
 class GPLAN_API AGPProjectile : public AActor
 {
@@ -30,6 +31,10 @@ public:
 	UPROPERTY(EditDefaultsOnly, Category = "Bullet")
 	float Damage = 20.0f;//默认子弹伤害
 
+	/** 命中时由来源 ASC 应用到目标 ASC 的即时伤害效果。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Bullet|Damage")
+	TSubclassOf<UGameplayEffect> DamageEffectClass;
+
 	/** 初始化子弹的伤害 */
 	void InitProjectile(float InDamage);
 
@@ -41,4 +46,6 @@ protected:
 	UFUNCTION()
 	void OnHit(UPrimitiveComponent* HitComp, AActor* OtherActor, UPrimitiveComponent* OtherComp, FVector NormalImpulse, const FHitResult& Hit);
 
+private:
+	bool bHasResolvedHit = false;
 };

@@ -3,13 +3,15 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "GameFramework/Character.h"
+#include "Characters/GPCharacterBase.h"
 #include "Logging/LogMacros.h"
 #include "GPPlayerCharacter.generated.h"
 
 
 
 class UGPWeaponComponent;
+class UGameplayAbility;
+struct FGameplayTag;
 
 //相机模式枚举
 UENUM(BlueprintType)
@@ -45,7 +47,7 @@ struct GPLAN_API FGPCameraModeSettings
 };
 
 UCLASS()
-class GPLAN_API AGPPlayerCharacter : public ACharacter
+class GPLAN_API AGPPlayerCharacter : public AGPCharacterBase
 {
 	GENERATED_BODY()
 
@@ -89,6 +91,12 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult) override;
+	virtual void PossessedBy(AController* NewController) override;
+	virtual void UnPossessed() override;
+	virtual void OnRep_PlayerState() override;
+	virtual void OnDeathStarted(AActor* DamageInstigator, AActor* DamageCauser) override;
 
 	/** 相机弹簧臂 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = Camera, meta = (AllowPrivateAccess = "true"))
@@ -101,6 +109,14 @@ protected:
 	/** 武器组件  */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Components")
 	TObjectPtr<UGPWeaponComponent> WeaponComponent;
+
+	/** 玩家初始技能。由权威端在 PlayerState 的 ASC 完成初始化后按类授予一次。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Abilities")
+	TArray<TSubclassOf<UGameplayAbility>> StartupAbilities;
+
+	/** 技能收尾后恢复普通连射的间隔（秒）。环射在同一帧内结束，也要留出停火窗口。 */
+	UPROPERTY(EditDefaultsOnly, Category = "Combat", meta = (ClampMin = "0.01"))
+	float FireResumeDelay = 0.1f;
 
 	/** 第一人称相机配置 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Camera|Modes")
@@ -127,6 +143,21 @@ protected:
 	float TopDownAimRotationSpeed = 12.0f;
 
 private:
+	void InitializePlayerAbilityActorInfo();
+	void BindCombatTags(UAbilitySystemComponent* ASC);
+	void HandleCombatTagChanged(FGameplayTag Tag, int32 NewCount);
+	void SetWeaponFiring(bool bShouldFire);
+	void ResumeWeaponFire();
+	TWeakObjectPtr<UAbilitySystemComponent> CombatTagASC;
+	FTimerHandle FireResumeTimer;
+	bool bFireHeld = false;
+	bool bSkillBlocksFire = false;
+
+	/** 闪避时用胶囊作为镜头位置参考，结束后平滑回到颈部。 */
+	FVector DodgeViewOffset = FVector::ZeroVector;
+	float DodgeViewWeight = 0.f;
+	bool bDodgeViewActive = false;
+
 	//获取指定模式的配置
 	FGPCameraModeSettings GetCameraSettingsForMode(EGPCameraMode Mode) const;
 
@@ -154,6 +185,7 @@ private:
 	//当前是否处于瞄准状态
 	bool bIsAiming = false;
 	//当前是否正在射击
+	UPROPERTY(Transient)
 	bool bIsFiring = false;
 
 	//------相机过渡相关数据------

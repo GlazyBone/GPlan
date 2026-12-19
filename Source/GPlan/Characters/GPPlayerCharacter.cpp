@@ -12,6 +12,13 @@
 
 #include "Combat/GPWeaponComponent.h"
 #include "Framework/GPPlayerController.h"
+#include "Framework/GPPlayerState.h"
+#include "Framework/GPGameMode.h"
+#include "AbilitySystem/GPAttributeSet.h"
+#include "AbilitySystem/GPGameplayTags.h"
+#include "AbilitySystemComponent.h"
+#include "GameplayAbilitySpec.h"
+#include "TimerManager.h"
 #include "GPlan.h"
 
 
@@ -86,6 +93,95 @@ void AGPPlayerCharacter::BeginPlay()
 	UpdateControllerInputMode();
 }
 
+void AGPPlayerCharacter::PossessedBy(AController* NewController)
+{
+	Super::PossessedBy(NewController);
+	InitializePlayerAbilityActorInfo();
+}
+
+void AGPPlayerCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	StopWeaponFire();
+	BindCombatTags(nullptr);
+	Super::EndPlay(EndPlayReason);
+}
+
+void AGPPlayerCharacter::UnPossessed()
+{
+	// 松开输入会发给新 Pawn，旧 Pawn 必须在失去控制时自行停止武器 Timer。
+	StopWeaponFire();
+	BindCombatTags(nullptr);
+	SetIsAiming(false);
+	// PlayerState 的 ASC 会跨 Pawn 保留，只取消当前旧 Avatar 上的闪避实例。
+	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent(); ASC && ASC->GetAvatarActor() == this)
+	{
+		FGameplayTagContainer DodgeAbilityTag(GPGameplayTags::Ability_Dodge);
+		ASC->CancelAbilities(&DodgeAbilityTag);
+	}
+	Super::UnPossessed();
+	UninitializeAbilityActorInfo();
+}
+
+void AGPPlayerCharacter::OnRep_PlayerState()
+{
+	Super::OnRep_PlayerState();
+	InitializePlayerAbilityActorInfo();
+}
+
+void AGPPlayerCharacter::InitializePlayerAbilityActorInfo()
+{
+	AGPPlayerState* GPPlayerState = GetPlayerState<AGPPlayerState>();
+	if (!GPPlayerState)
+	{
+		BindCombatTags(nullptr);
+		UninitializeAbilityActorInfo();
+		return;
+	}
+	GPPlayerState->PrepareForPawn(this);
+	InitializeAbilityActorInfo(GPPlayerState, GPPlayerState->GetAbilitySystemComponent(), GPPlayerState->GetAttributeSet());
+	BindCombatTags(GetAbilitySystemComponent());
+	if (HasAuthority())
+	{
+		if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent(); ASC && ASC->GetAvatarActor() == this)
+		{
+			for (const TSubclassOf<UGameplayAbility>& AbilityClass : StartupAbilities)
+			{
+				if (!AbilityClass || AbilityClass->HasAnyClassFlags(CLASS_Abstract)) { continue; }
+				const bool bAlreadyGranted = ASC->GetActivatableAbilities().ContainsByPredicate(
+					[&AbilityClass](const FGameplayAbilitySpec& Spec) { return Spec.Ability && Spec.Ability->GetClass() == AbilityClass; });
+				if (!bAlreadyGranted) { ASC->GiveAbility(FGameplayAbilitySpec(AbilityClass, 1)); }
+			}
+		}
+	}
+	if (AGPPlayerController* PlayerController = Cast<AGPPlayerController>(GetController()))
+	{
+		PlayerController->RefreshPlayerHealthBar();
+	}
+	if (IsDead() && GetCharacterMovement())
+	{
+		GetCharacterMovement()->DisableMovement();
+	}
+}
+
+void AGPPlayerCharacter::OnDeathStarted(AActor* DamageInstigator, AActor* DamageCauser)
+{
+	Super::OnDeathStarted(DamageInstigator, DamageCauser);
+	if (HasAuthority())
+	{
+		if (AGPGameMode* GameMode = GetWorld() ? GetWorld()->GetAuthGameMode<AGPGameMode>() : nullptr)
+		{
+			GameMode->NotifyPlayerDied(this);
+		}
+	}
+	StopWeaponFire();
+	SetIsAiming(false);
+	if (GetCharacterMovement())
+	{
+		GetCharacterMovement()->StopMovementImmediately();
+		GetCharacterMovement()->DisableMovement();
+	}
+}
+
 void AGPPlayerCharacter::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
@@ -131,10 +227,26 @@ void AGPPlayerCharacter::ToggleCameraMode()
 	}
 }
 
+void AGPPlayerCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
+{
+	Super::CalcCamera(DeltaTime, OutResult);
+	if (DodgeViewWeight <= 0.f || CurrentCameraMode != EGPCameraMode::FirstPerson) { return; }
+
+	// 保留实时视线旋转，隔离全身动作导致的颈部前后摆动。
+	const FVector StableLocation = GetActorTransform().TransformPositionNoScale(DodgeViewOffset);
+	if (!bDodgeViewActive)
+	{
+		DodgeViewWeight = FMath::Max(0.f, DodgeViewWeight - DeltaTime / 0.15f);
+	}
+	OutResult.Location = FMath::Lerp(OutResult.Location, StableLocation, DodgeViewWeight);
+}
+
 void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 {
 	//已经处于目标模式时，不重复启动过渡
 	if (NewMode == CurrentCameraMode) { return; }
+	DodgeViewWeight = 0.f;
+	bDodgeViewActive = false;
 
 	//获取当前控制器
 	AController* OwningController = GetController();
@@ -281,32 +393,92 @@ bool AGPPlayerCharacter::GetAimTargetLocation(FVector& OutAimPoint) const
 	return true;
 }
 
+void AGPPlayerCharacter::BindCombatTags(UAbilitySystemComponent* ASC)
+{
+	if (CombatTagASC.Get() == ASC && ASC) { return; }
+	if (UAbilitySystemComponent* Previous = CombatTagASC.Get())
+	{
+		Previous->RegisterGameplayTagEvent(GPGameplayTags::State_Dodging).RemoveAll(this);
+		Previous->RegisterGameplayTagEvent(GPGameplayTags::State_RadialBursting).RemoveAll(this);
+		StopWeaponFire();
+	}
+	CombatTagASC = ASC;
+	bSkillBlocksFire = false;
+	bDodgeViewActive = false;
+	DodgeViewWeight = 0.f;
+	if (!ASC) { return; }
+
+	ASC->RegisterGameplayTagEvent(GPGameplayTags::State_Dodging).AddUObject(this, &AGPPlayerCharacter::HandleCombatTagChanged);
+	ASC->RegisterGameplayTagEvent(GPGameplayTags::State_RadialBursting).AddUObject(this, &AGPPlayerCharacter::HandleCombatTagChanged);
+	HandleCombatTagChanged(GPGameplayTags::State_Dodging, ASC->GetTagCount(GPGameplayTags::State_Dodging));
+}
+
+void AGPPlayerCharacter::HandleCombatTagChanged(FGameplayTag Tag, int32 NewCount)
+{
+	UAbilitySystemComponent* ASC = CombatTagASC.Get();
+	if (!ASC || ASC->GetAvatarActor() != this) { return; }
+	if (Tag == GPGameplayTags::State_Dodging)
+	{
+		bDodgeViewActive = NewCount > 0 && CurrentCameraMode == EGPCameraMode::FirstPerson && !bIsCameraToggling;
+		if (bDodgeViewActive && FollowCamera)
+		{
+			DodgeViewOffset = GetActorTransform().InverseTransformPositionNoScale(FollowCamera->GetComponentLocation());
+			DodgeViewWeight = 1.f;
+		}
+	}
+
+	// 同时使用两个技能时，最后一个结束才能恢复；冷却标签不参与停火。
+	const bool bBlocked = ASC->HasMatchingGameplayTag(GPGameplayTags::State_Dodging)
+		|| ASC->HasMatchingGameplayTag(GPGameplayTags::State_RadialBursting);
+	if (bSkillBlocksFire == bBlocked) { return; }
+	bSkillBlocksFire = bBlocked;
+	GetWorldTimerManager().ClearTimer(FireResumeTimer);
+	if (bBlocked)
+	{
+		SetWeaponFiring(false);
+	}
+	else if (bFireHeld && !IsDead())
+	{
+		GetWorldTimerManager().SetTimer(FireResumeTimer, this, &AGPPlayerCharacter::ResumeWeaponFire,
+			FMath::Max(0.01f, FireResumeDelay), false);
+	}
+}
+
 void AGPPlayerCharacter::StartWeaponFire()
 {
-	//开启开火标记并更新角色旋转模式
-	bIsFiring = true;
-	UpdateCharacterRotationMode();
-
-	if (WeaponComponent)
-	{
-		WeaponComponent->StartFire();
-	}
+	if (IsDead()) { return; }
+	bFireHeld = true;
+	if (!bSkillBlocksFire && !GetWorldTimerManager().IsTimerActive(FireResumeTimer)) { SetWeaponFiring(true); }
 }
 
 void AGPPlayerCharacter::StopWeaponFire()
 {
-	if (WeaponComponent)
-	{
-		WeaponComponent->StopFire();
-	}
+	bFireHeld = false;
+	GetWorldTimerManager().ClearTimer(FireResumeTimer);
+	SetWeaponFiring(false);
+}
 
-	//关闭开火标记并更新角色旋转模式
-	bIsFiring = false;
+void AGPPlayerCharacter::ResumeWeaponFire()
+{
+	if (!bFireHeld || bSkillBlocksFire || IsDead() || !GetController() || GetController()->GetPawn() != this) { return; }
+	const AGPGameMode* GameMode = GetWorld()->GetAuthGameMode<AGPGameMode>();
+	if (GameMode && GameMode->IsMatchEnded()) { return; }
+	SetWeaponFiring(true);
+}
+
+void AGPPlayerCharacter::SetWeaponFiring(bool bShouldFire)
+{
+	if (bIsFiring == bShouldFire) { return; }
+	bIsFiring = bShouldFire;
 	UpdateCharacterRotationMode();
+	if (!WeaponComponent) { return; }
+	if (bIsFiring) { WeaponComponent->StartFire(); }
+	else { WeaponComponent->StopFire(); }
 }
 
 void AGPPlayerCharacter::SetIsAiming(bool bNewIsAiming)
 {
+	if (IsDead() && bNewIsAiming) { return; }
 	if (bIsAiming == bNewIsAiming) { return; }
 
 	//改变瞄准状态
