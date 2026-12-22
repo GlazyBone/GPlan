@@ -35,7 +35,7 @@ public:
 	/** GAS 初始化完成时由玩家 Pawn 调用，确保晚于接管的血条读到有效属性。 */
 	void RefreshPlayerHealthBar();
 
-	/** 按当前移动输入闪避。无输入时第一、三人称沿镜头水平前向，俯视角沿角色前向。 */
+	/** 按当前移动输入闪避。无输入时第一、三人称沿镜头水平后方，俯视角沿角色后方。 */
 	FVector GetDodgeDirection() const;
 
 protected:

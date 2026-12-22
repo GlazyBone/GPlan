@@ -5,14 +5,12 @@
 #include "AbilitySystem/GPGameplayTags.h"
 #include "AbilitySystemComponent.h"
 #include "Abilities/Tasks/AbilityTask_ApplyRootMotionConstantForce.h"
-#include "Animation/AnimInstance.h"
-#include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
-#include "Components/SkeletalMeshComponent.h"
 #include "Characters/GPPlayerCharacter.h"
 #include "Framework/GPPlayerController.h"
 #include "Framework/GPGameMode.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/RootMotionSource.h"
 #include "GameplayEffect.h"
 #include "GPlan.h"
 
@@ -20,9 +18,12 @@ UGPGA_Dodge::UGPGA_Dodge(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
 	InstancingPolicy = EGameplayAbilityInstancingPolicy::InstancedPerActor;
+	// 当前校验、位移和无敌都依赖权威端。避免预测端因没有 GameMode 立即取消同一次闪避。
+	NetExecutionPolicy = EGameplayAbilityNetExecutionPolicy::ServerOnly;
 	SetAssetTags(FGameplayTagContainer(GPGameplayTags::Ability_Dodge));
 	ActivationBlockedTags.AddTag(GPGameplayTags::State_Dead);
 	ActivationOwnedTags.AddTag(GPGameplayTags::State_Dodging);
+	ActivationOwnedTags.AddTag(GPGameplayTags::State_BlockWeaponFire);
 }
 
 void UGPGA_Dodge::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
@@ -38,7 +39,11 @@ void UGPGA_Dodge::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const
 
 	// 方向只在激活时采样一次，避免闪避过程中输入变化改变轨迹。
 	const FVector DodgeDirection = PlayerController ? PlayerController->GetDodgeDirection() : FVector::ZeroVector;
-	const float DodgeSpeed = GPDodgeMotion::GetSpeed(DodgeDistance, DodgeDuration);
+	UAnimSequence* Sequence = Character ? SelectDodgeAnimation(Character->GetActorQuat().UnrotateVector(DodgeDirection)) : nullptr;
+	const float Duration = bUseAnimationDuration && Sequence ? Sequence->GetPlayLength() / Sequence->RateScale : DodgeDuration;
+	const float MeanSpeed = GPDodgeMotion::GetMeanSpeedMultiplier(DodgeSpeedCurve);
+	UCurveFloat* SpeedCurve = MeanSpeed > KINDA_SMALL_NUMBER ? DodgeSpeedCurve.Get() : nullptr;
+	const float DodgeSpeed = GPDodgeMotion::GetSpeed(DodgeDistance, Duration) / (SpeedCurve ? MeanSpeed : 1.f);
 	const UGameplayEffect* EffectDefault = InvulnerabilityEffectClass ? InvulnerabilityEffectClass->GetDefaultObject<UGameplayEffect>() : nullptr;
 	const UGameplayEffect* CooldownDefault = GetCooldownGameplayEffect();
 	const float AbilityLevel = ActorInfo ? GetAbilityLevel(Handle, ActorInfo) : 0.0f;
@@ -49,7 +54,7 @@ void UGPGA_Dodge::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const
 	const bool bValid = Character && ASC && ASC->GetAvatarActor() == Character && Character->HasAuthority() && GameMode
 		&& !Character->IsDead()
 		&& Movement && ActorInfo->MovementComponent.Get() == Movement && Movement->MovementMode != MOVE_None
-		&& !DodgeDirection.ContainsNaN() && !DodgeDirection.IsNearlyZero() && DodgeSpeed > 0.f
+		&& !DodgeDirection.ContainsNaN() && !DodgeDirection.IsNearlyZero() && FMath::IsFinite(DodgeSpeed) && DodgeSpeed > 0.f
 		&& EffectDefault && EffectDefault->DurationPolicy == EGameplayEffectDurationType::HasDuration
 		&& EffectDefault->GetGrantedTags().HasTagExact(GPGameplayTags::State_Invulnerable)
 		&& bValidInvulnerabilityDuration && FMath::IsFinite(InvulnerabilityDuration) && InvulnerabilityDuration > 0.0f
@@ -84,48 +89,50 @@ void UGPGA_Dodge::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const
 		return;
 	}
 
+	// 仅覆盖水平速度。跳跃和下落全程交由 CharacterMovement 计算。
+	static const FName MotionName(TEXT("DodgeRootMotion"));
 	UAbilityTask_ApplyRootMotionConstantForce* MoveTask = UAbilityTask_ApplyRootMotionConstantForce::ApplyRootMotionConstantForce(
-		this, FName(TEXT("DodgeRootMotion")), DodgeDirection, DodgeSpeed, DodgeDuration, false, nullptr,
-		ERootMotionFinishVelocityMode::SetVelocity, FVector::ZeroVector, 0.0f, false);
+		this, MotionName, DodgeDirection, DodgeSpeed, Duration, false, SpeedCurve,
+		ERootMotionFinishVelocityMode::MaintainLastRootMotionVelocity, FVector::ZeroVector, 0.0f, true);
 	if (!MoveTask)
 	{
 		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
 		return;
 	}
+	// ConstantForce 默认走完整个末帧。动画时长不能整除帧长时只走剩余时间。
+	if (TSharedPtr<FRootMotionSource> Source = Movement->GetRootMotionSource(MotionName))
+	{
+		Source->Settings.UnSetFlag(ERootMotionSourceSettingsFlags::DisablePartialEndTick);
+	}
+	DodgeMovement = Movement;
+	// 保留胶囊阻挡和滑墙，不让高速位移对模拟物理的碰撞体施加推力。
+	bRestorePhysicsInteraction = Movement->bEnablePhysicsInteraction;
+	Movement->bEnablePhysicsInteraction = false;
 	MoveTask->OnFinish.AddDynamic(this, &UGPGA_Dodge::OnDodgeFinished);
 	MoveTask->ReadyForActivation();
-	if (IsActive()) { PlayDodgeAnimation(Character, DodgeDirection); }
+	// 移动时长与观察者视角无关，各端只决定是否播放表现。
+	if (IsActive() && Sequence) { Character->MulticastDodgeAnimation(Sequence, DodgeSlot, Duration); }
 }
 
-void UGPGA_Dodge::PlayDodgeAnimation(AGPPlayerCharacter* Character, const FVector& WorldDirection)
+UAnimSequence* UGPGA_Dodge::SelectDodgeAnimation(const FVector& LocalDirection) const
 {
-	USkeletalMeshComponent* Mesh = Character ? Character->GetMesh() : nullptr;
-	UAnimInstance* AnimInstance = Mesh ? Mesh->GetAnimInstance() : nullptr;
-	if (!AnimInstance || DodgeSlot.IsNone()) { return; }
+	if (DodgeSlot.IsNone()) { return nullptr; }
 
 	UAnimSequence* Sequence = nullptr;
-	switch (GPDodgeMotion::SelectAnimation(Character->GetActorQuat().UnrotateVector(WorldDirection)))
+	switch (GPDodgeMotion::SelectAnimation(LocalDirection))
 	{
 	case GPDodgeMotion::EDirection::Forward:  Sequence = DashForward; break;
 	case GPDodgeMotion::EDirection::Backward: Sequence = DashBackward; break;
 	case GPDodgeMotion::EDirection::Left:     Sequence = DashLeft; break;
 	case GPDodgeMotion::EDirection::Right:    Sequence = DashRight; break;
 	}
-	if (!Sequence) { return; }
-	if (Sequence->HasRootMotion() || Sequence->RateScale <= 0.f || Sequence->GetPlayLength() <= 0.f)
+	if (!Sequence) { return nullptr; }
+	if (Sequence->HasRootMotion() || !FMath::IsFinite(Sequence->RateScale) || Sequence->RateScale <= 0.f || Sequence->GetPlayLength() <= 0.f)
 	{
 		UE_LOG(LogGP, Warning, TEXT("跳过闪避动画 %s，请使用关闭根运动的正速原地序列"), *GetNameSafe(Sequence));
-		return;
+		return nullptr;
 	}
-
-	const float BlendTime = FMath::Min(0.06f, DodgeDuration * 0.2f);
-	const float PlayRate = Sequence->GetPlayLength() / (DodgeDuration * Sequence->RateScale);
-	UAnimMontage* Montage = UAnimMontage::CreateSlotAnimationAsDynamicMontage(Sequence, DodgeSlot, BlendTime, BlendTime);
-	if (Montage && AnimInstance->Montage_Play(Montage, PlayRate, EMontagePlayReturnType::MontageLength, 0.f, false) > 0.f)
-	{
-		DodgeAnimInstance = AnimInstance;
-		DodgeMontage = Montage;
-	}
+	return Sequence;
 }
 
 void UGPGA_Dodge::OnDodgeFinished()
@@ -152,12 +159,21 @@ void UGPGA_Dodge::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGam
 		BoundGameMode->OnMatchEnded.RemoveDynamic(this, &UGPGA_Dodge::OnMatchEnded);
 	}
 	BoundGameMode.Reset();
-	if (bWasCancelled && DodgeAnimInstance.IsValid() && DodgeMontage.IsValid())
+	// 结束时只收住本次冲刺的水平速度，保留上升或下落速度。
+	if (UCharacterMovementComponent* Movement = DodgeMovement.Get())
 	{
-		DodgeAnimInstance->Montage_Stop(0.05f, DodgeMontage.Get());
+		Movement->Velocity.X = 0.f;
+		Movement->Velocity.Y = 0.f;
+		Movement->bEnablePhysicsInteraction = bRestorePhysicsInteraction;
+		if (bWasCancelled)
+		{
+			if (AGPPlayerCharacter* Character = Cast<AGPPlayerCharacter>(Movement->GetOwner()))
+			{
+				Character->MulticastDodgeAnimation(nullptr, NAME_None, 0.f);
+			}
+		}
 	}
-	DodgeAnimInstance.Reset();
-	DodgeMontage.Reset();
+	DodgeMovement.Reset();
 	if (ActorInfo)
 	{
 		if (UAbilitySystemComponent* ASC = ActorInfo->AbilitySystemComponent.Get(); ASC && InvulnerabilityHandle.IsValid())

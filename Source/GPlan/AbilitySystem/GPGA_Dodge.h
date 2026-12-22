@@ -8,10 +8,9 @@
 
 class UGameplayEffect;
 class AGPGameMode;
-class AGPPlayerCharacter;
-class UAnimInstance;
-class UAnimMontage;
 class UAnimSequence;
+class UCharacterMovementComponent;
+class UCurveFloat;
 
 /** 闪避，由技能蓝图配置冷却和玩法参数。 */
 UCLASS(Abstract, Blueprintable)
@@ -36,9 +35,17 @@ protected:
 
 	/** 闪避距离（厘米） */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Dodge", meta = (ClampMin = "1.0"))
-	float DodgeDistance = 450.0f;
+	float DodgeDistance = 600.0f;
 
-	/** 位移时长（秒），无敌时长单独由 GE 配置 */
+	/** 横轴为闪避进度 0～1，纵轴为非负速度倍率。按面积归一化，空曲线回退匀速。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Dodge")
+	TObjectPtr<UCurveFloat> DodgeSpeedCurve;
+
+	/** 按所选方向动画的原速时长移动。无敌时长仍由独立 GE 配置。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Dodge")
+	bool bUseAnimationDuration = true;
+
+	/** 关闭动画同步或没有可用动画时的位移时长（秒）。 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Dodge", meta = (ClampMin = "0.01"))
 	float DodgeDuration = 0.5f;
 
@@ -63,11 +70,9 @@ protected:
 	TObjectPtr<UAnimSequence> DashRight;
 
 private:
-	void PlayDodgeAnimation(AGPPlayerCharacter* Character, const FVector& WorldDirection);
-
-	/** 取消时只停止本次创建的动态蒙太奇。 */
-	TWeakObjectPtr<UAnimInstance> DodgeAnimInstance;
-	TWeakObjectPtr<UAnimMontage> DodgeMontage;
+	UAnimSequence* SelectDodgeAnimation(const FVector& LocalDirection) const;
+	TWeakObjectPtr<UCharacterMovementComponent> DodgeMovement;
+	bool bRestorePhysicsInteraction = false;
 
 	/** 只移除本次闪避施加的无敌，避免打断其他来源的保护。 */
 	FActiveGameplayEffectHandle InvulnerabilityHandle;

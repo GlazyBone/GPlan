@@ -22,6 +22,8 @@ namespace GPGameplayTags
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(State_Invulnerable)
 	//正在闪避
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(State_Dodging)
+	//拥有此标签期间普通武器停火，允许多个来源叠加
+	UE_DECLARE_GAMEPLAY_TAG_EXTERN(State_BlockWeaponFire)
 	//正在释放环形弹幕
 	UE_DECLARE_GAMEPLAY_TAG_EXTERN(State_RadialBursting)
 }

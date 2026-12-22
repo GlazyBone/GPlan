@@ -18,9 +18,11 @@ bool FGPDodgeDirectionTest::RunTest(const FString& Parameters)
 	const FVector Left = GPDodgeMotion::ResolveDirection(FVector2D(-1, 0), 0, Facing, true);
 	TestTrue(TEXT("横移时忽略反向瞄准"), Left.Equals(-Facing));
 	const FVector Idle = GPDodgeMotion::ResolveDirection(FVector2D::ZeroVector, 0, Facing, true);
-	TestTrue(TEXT("俯视角松开后按角色前向"), Idle.Equals(Facing));
-	const FVector CameraForward = GPDodgeMotion::ResolveDirection(FVector2D::ZeroVector, 90, -Facing, false);
-	TestTrue(TEXT("第三人称静止时忽略背向镜头前方的角色朝向"), CameraForward.Equals(Facing));
+	TestTrue(TEXT("俯视角无输入时向角色身后闪避"), Idle.Equals(-Facing));
+	const FVector CameraBack = GPDodgeMotion::ResolveDirection(FVector2D::ZeroVector, 90, FVector::ForwardVector, false);
+	TestTrue(TEXT("第一、三人称无输入时向镜头水平后方闪避"), CameraBack.Equals(-Facing));
+	const FVector Forward = GPDodgeMotion::ResolveDirection(FVector2D(0, 1), 90, FVector::ForwardVector, false);
+	TestTrue(TEXT("主动前进仍向前闪避"), Forward.Equals(Facing));
 	const FVector Diagonal = GPDodgeMotion::ResolveDirection(FVector2D(1, 1), 90, Facing, false);
 	TestTrue(TEXT("斜向跟随相机水平旋转并归一化"), Diagonal.Equals(FVector(-1, 1, 0).GetSafeNormal()));
 	using namespace GPDodgeMotion;
@@ -56,6 +58,41 @@ bool FGPDodgeDistanceTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(TEXT("0.35 秒水平位移 450 cm"), Total.Equals(FVector(Distance, 0, 0), 0.01));
 	TestEqual(TEXT("零时长不能启动位移"), GPDodgeMotion::GetSpeed(Distance, 0.f), 0.f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPDodgeSpeedCurveTest, "GPlan.Dodge.SpeedCurve",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FGPDodgeSpeedCurveTest::RunTest(const FString& Parameters)
+{
+	UCurveFloat* Curve = NewObject<UCurveFloat>();
+	TestEqual(TEXT("未配置时回退匀速"), GPDodgeMotion::GetMeanSpeedMultiplier(nullptr), 0.f);
+	TestEqual(TEXT("空曲线回退匀速"), GPDodgeMotion::GetMeanSpeedMultiplier(Curve), 0.f);
+	// 面积为 2 的三角形，归一化后在动作中段达到两倍均速。
+	for (const FVector2D Key : { FVector2D(0, 0), FVector2D(0.5, 4), FVector2D(1, 0) })
+	{
+		const FKeyHandle Handle = Curve->FloatCurve.AddKey(Key.X, Key.Y);
+		Curve->FloatCurve.SetKeyInterpMode(Handle, RCIM_Linear);
+	}
+	const float Mean = GPDodgeMotion::GetMeanSpeedMultiplier(Curve);
+	if (!TestEqual(TEXT("速度倍率均值"), Mean, 2.f)) { return false; }
+	const ACharacter* Character = GetDefault<ACharacter>();
+	const UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
+	FRootMotionSource_ConstantForce Source;
+	Source.Duration = 1.f;
+	Source.Force = FVector::ForwardVector * (GPDodgeMotion::GetSpeed(600.f, Source.Duration) / Mean);
+	Source.StrengthOverTime = Curve;
+	double Total = 0.0;
+	constexpr float Step = 1.f / 60.f;
+	for (int32 Index = 0; Index < 60; ++Index)
+	{
+		Source.PrepareRootMotion(Step, Step, *Character, *Movement);
+		Total += Source.RootMotionParams.GetRootMotionTransform().GetTranslation().X * Step;
+	}
+	TestTrue(TEXT("调速后保留配置距离"), FMath::IsNearlyEqual(Total, 600.0, 0.01));
+	Curve->FloatCurve.UpdateOrAddKey(0.5f, -1.f);
+	TestEqual(TEXT("负倍率回退匀速"), GPDodgeMotion::GetMeanSpeedMultiplier(Curve), 0.f);
 	return true;
 }
 

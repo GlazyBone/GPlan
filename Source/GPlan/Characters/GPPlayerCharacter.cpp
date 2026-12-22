@@ -1,6 +1,10 @@
 ﻿//Copyright GPlan Project. All Rights Reserved.
 
 #include "GPPlayerCharacter.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
+#include "Animation/AnimSequence.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Camera/CameraComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -18,7 +22,6 @@
 #include "AbilitySystem/GPGameplayTags.h"
 #include "AbilitySystemComponent.h"
 #include "GameplayAbilitySpec.h"
-#include "TimerManager.h"
 #include "GPlan.h"
 
 
@@ -86,6 +89,12 @@ void AGPPlayerCharacter::BeginPlay()
 {
 	Super::BeginPlay();
 
+	// 敌我移动只由胶囊互相阻挡。全身动画的骨骼碰撞体会伸出胶囊，不能挤开 EnemyCharacter。
+	if (USkeletalMeshComponent* PlayerMesh = GetMesh())
+	{
+		PlayerMesh->SetCollisionResponseToChannel(ECC_GameTraceChannel1, ECR_Ignore);
+	}
+
 	//获取当前相机的配置并应用实际的相机组件
 	ApplyCameraSettings(GetCameraSettingsForMode(CurrentCameraMode));
 	//根据当前模式更新角色旋转规则和控制器输入模式
@@ -112,11 +121,12 @@ void AGPPlayerCharacter::UnPossessed()
 	StopWeaponFire();
 	BindCombatTags(nullptr);
 	SetIsAiming(false);
-	// PlayerState 的 ASC 会跨 Pawn 保留，只取消当前旧 Avatar 上的闪避实例。
+	// PlayerState 的 ASC 会跨 Pawn 保留，不能把这次动作的施法状态带给新 Pawn。
 	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent(); ASC && ASC->GetAvatarActor() == this)
 	{
-		FGameplayTagContainer DodgeAbilityTag(GPGameplayTags::Ability_Dodge);
-		ASC->CancelAbilities(&DodgeAbilityTag);
+		FGameplayTagContainer ActionTags(GPGameplayTags::Ability_Dodge);
+		ActionTags.AddTag(GPGameplayTags::Ability_RadialBurst);
+		ASC->CancelAbilities(&ActionTags);
 	}
 	Super::UnPossessed();
 	UninitializeAbilityActorInfo();
@@ -227,26 +237,62 @@ void AGPPlayerCharacter::ToggleCameraMode()
 	}
 }
 
-void AGPPlayerCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
+bool AGPPlayerCharacter::IsLocalFirstPerson() const
 {
-	Super::CalcCamera(DeltaTime, OutResult);
-	if (DodgeViewWeight <= 0.f || CurrentCameraMode != EGPCameraMode::FirstPerson) { return; }
+	return IsLocallyControlled() && CurrentCameraMode == EGPCameraMode::FirstPerson;
+}
 
-	// 保留实时视线旋转，隔离全身动作导致的颈部前后摆动。
-	const FVector StableLocation = GetActorTransform().TransformPositionNoScale(DodgeViewOffset);
-	if (!bDodgeViewActive)
+void AGPPlayerCharacter::NotifyControllerChanged()
+{
+	Super::NotifyControllerChanged();
+	if (!GetMesh()) { return; }
+	// 换人或客户端延迟接管时，重新挂到本机角色的颈部，旧角色恢复显示头部。
+	if (IsLocalFirstPerson() && CameraBoom && FollowCamera)
 	{
-		DodgeViewWeight = FMath::Max(0.f, DodgeViewWeight - DeltaTime / 0.15f);
+		ApplyCameraSettings(FPCameraSettings);
 	}
-	OutResult.Location = FMath::Lerp(OutResult.Location, StableLocation, DodgeViewWeight);
+	else
+	{
+		GetMesh()->UnHideBoneByName(TEXT("head"));
+	}
+}
+
+void AGPPlayerCharacter::MulticastDodgeAnimation_Implementation(UAnimSequence* Sequence, FName Slot, float Duration)
+{
+	if (!Sequence)
+	{
+		if (DodgeAnimInstance.IsValid() && DodgeMontage.IsValid())
+		{
+			DodgeAnimInstance->Montage_Stop(0.05f, DodgeMontage.Get());
+		}
+		DodgeAnimInstance.Reset();
+		DodgeMontage.Reset();
+		return;
+	}
+
+	if (GetNetMode() == NM_DedicatedServer || IsDead()) { return; }
+	// 只改变本机的表现层。第一人称手臂在左手 IK 前混合，不让全身动作带动颈部。
+	const bool bArmsOnly = IsLocalFirstPerson();
+	if (bArmsOnly) { Slot = FirstPersonDodgeSlot; }
+	UAnimInstance* AnimInstance = GetMesh() ? GetMesh()->GetAnimInstance() : nullptr;
+	if (!AnimInstance || Slot.IsNone() || Duration <= 0.f || Sequence->RateScale <= 0.f) { return; }
+
+	const float BlendTime = FMath::Min(bArmsOnly ? 0.12f : 0.06f, Duration * 0.2f);
+	const float PlayRate = Sequence->GetPlayLength() / (Duration * Sequence->RateScale);
+	UAnimMontage* Montage = UAnimMontage::CreateSlotAnimationAsDynamicMontage(Sequence, Slot, BlendTime, BlendTime);
+	if (Montage && AnimInstance->Montage_Play(Montage, PlayRate, EMontagePlayReturnType::MontageLength, 0.f, false) > 0.f)
+	{
+		DodgeAnimInstance = AnimInstance;
+		DodgeMontage = Montage;
+	}
 }
 
 void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 {
-	//已经处于目标模式时，不重复启动过渡
 	if (NewMode == CurrentCameraMode) { return; }
-	DodgeViewWeight = 0.f;
-	bDodgeViewActive = false;
+	// 闪避开始时已决定本机是否播全身动作，动作中途不跨越第一人称边界。
+	if ((IsLocalFirstPerson() || NewMode == EGPCameraMode::FirstPerson) && CombatTagASC.IsValid()
+		&& CombatTagASC->HasMatchingGameplayTag(GPGameplayTags::State_Dodging)) { return; }
 
 	//获取当前控制器
 	AController* OwningController = GetController();
@@ -398,72 +444,47 @@ void AGPPlayerCharacter::BindCombatTags(UAbilitySystemComponent* ASC)
 	if (CombatTagASC.Get() == ASC && ASC) { return; }
 	if (UAbilitySystemComponent* Previous = CombatTagASC.Get())
 	{
-		Previous->RegisterGameplayTagEvent(GPGameplayTags::State_Dodging).RemoveAll(this);
-		Previous->RegisterGameplayTagEvent(GPGameplayTags::State_RadialBursting).RemoveAll(this);
+		Previous->RegisterGameplayTagEvent(GPGameplayTags::State_BlockWeaponFire).RemoveAll(this);
 		StopWeaponFire();
 	}
 	CombatTagASC = ASC;
-	bSkillBlocksFire = false;
-	bDodgeViewActive = false;
-	DodgeViewWeight = 0.f;
+	bWeaponFireBlocked = false;
 	if (!ASC) { return; }
 
-	ASC->RegisterGameplayTagEvent(GPGameplayTags::State_Dodging).AddUObject(this, &AGPPlayerCharacter::HandleCombatTagChanged);
-	ASC->RegisterGameplayTagEvent(GPGameplayTags::State_RadialBursting).AddUObject(this, &AGPPlayerCharacter::HandleCombatTagChanged);
-	HandleCombatTagChanged(GPGameplayTags::State_Dodging, ASC->GetTagCount(GPGameplayTags::State_Dodging));
+	// 只关注首个来源授予和最后一个来源移除，不逐个判断技能。
+	ASC->RegisterGameplayTagEvent(GPGameplayTags::State_BlockWeaponFire)
+		.AddUObject(this, &AGPPlayerCharacter::HandleFireBlockChanged);
+	bWeaponFireBlocked = ASC->HasMatchingGameplayTag(GPGameplayTags::State_BlockWeaponFire);
 }
 
-void AGPPlayerCharacter::HandleCombatTagChanged(FGameplayTag Tag, int32 NewCount)
+void AGPPlayerCharacter::HandleFireBlockChanged(FGameplayTag Tag, int32 NewCount)
 {
 	UAbilitySystemComponent* ASC = CombatTagASC.Get();
 	if (!ASC || ASC->GetAvatarActor() != this) { return; }
-	if (Tag == GPGameplayTags::State_Dodging)
-	{
-		bDodgeViewActive = NewCount > 0 && CurrentCameraMode == EGPCameraMode::FirstPerson && !bIsCameraToggling;
-		if (bDodgeViewActive && FollowCamera)
-		{
-			DodgeViewOffset = GetActorTransform().InverseTransformPositionNoScale(FollowCamera->GetComponentLocation());
-			DodgeViewWeight = 1.f;
-		}
-	}
-
-	// 同时使用两个技能时，最后一个结束才能恢复；冷却标签不参与停火。
-	const bool bBlocked = ASC->HasMatchingGameplayTag(GPGameplayTags::State_Dodging)
-		|| ASC->HasMatchingGameplayTag(GPGameplayTags::State_RadialBursting);
-	if (bSkillBlocksFire == bBlocked) { return; }
-	bSkillBlocksFire = bBlocked;
-	GetWorldTimerManager().ClearTimer(FireResumeTimer);
-	if (bBlocked)
+	bWeaponFireBlocked = NewCount > 0;
+	if (bWeaponFireBlocked)
 	{
 		SetWeaponFiring(false);
+		return;
 	}
-	else if (bFireHeld && !IsDead())
-	{
-		GetWorldTimerManager().SetTimer(FireResumeTimer, this, &AGPPlayerCharacter::ResumeWeaponFire,
-			FMath::Max(0.01f, FireResumeDelay), false);
-	}
+
+	if (!bFireHeld || IsDead() || !GetController() || GetController()->GetPawn() != this) { return; }
+	const AGPGameMode* GameMode = GetWorld()->GetAuthGameMode<AGPGameMode>();
+	if (GameMode && GameMode->IsMatchEnded()) { return; }
+	SetWeaponFiring(true);
 }
 
 void AGPPlayerCharacter::StartWeaponFire()
 {
 	if (IsDead()) { return; }
 	bFireHeld = true;
-	if (!bSkillBlocksFire && !GetWorldTimerManager().IsTimerActive(FireResumeTimer)) { SetWeaponFiring(true); }
+	if (!bWeaponFireBlocked) { SetWeaponFiring(true); }
 }
 
 void AGPPlayerCharacter::StopWeaponFire()
 {
 	bFireHeld = false;
-	GetWorldTimerManager().ClearTimer(FireResumeTimer);
 	SetWeaponFiring(false);
-}
-
-void AGPPlayerCharacter::ResumeWeaponFire()
-{
-	if (!bFireHeld || bSkillBlocksFire || IsDead() || !GetController() || GetController()->GetPawn() != this) { return; }
-	const AGPGameMode* GameMode = GetWorld()->GetAuthGameMode<AGPGameMode>();
-	if (GameMode && GameMode->IsMatchEnded()) { return; }
-	SetWeaponFiring(true);
 }
 
 void AGPPlayerCharacter::SetWeaponFiring(bool bShouldFire)
@@ -521,7 +542,7 @@ FGPCameraModeSettings AGPPlayerCharacter::GetCurrentCameraSettings() const
 
 void AGPPlayerCharacter::ApplyCameraSettings(const FGPCameraModeSettings& Settings)
 {
-	if (CurrentCameraMode == EGPCameraMode::FirstPerson)
+	if (IsLocalFirstPerson())
 	{
 		//摄像机吸附到颈部骨骼
 		CameraBoom->AttachToComponent(GetMesh(), FAttachmentTransformRules::SnapToTargetNotIncludingScale, TEXT("neck_01"));

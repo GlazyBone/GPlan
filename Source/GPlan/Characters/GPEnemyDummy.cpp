@@ -6,6 +6,7 @@
 #include "Combat/GPHealthComponent.h"
 #include "Framework/GPGameMode.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimMontage.h"
@@ -37,12 +38,26 @@ AGPEnemyDummy::AGPEnemyDummy()
 void AGPEnemyDummy::BeginPlay()
 {
 	Super::BeginPlay();
+	// 靶子保留角色和弹丸的扫掠阻挡，不参与刚体推挤，也不能当作台阶。
+	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+	GetCapsuleComponent()->CanCharacterStepUpOn = ECB_No;
 	InitializeAbilityActorInfo(this, AbilitySystemComponent, AttributeSet);
+	HealthBarWidgetComponent->SetVisibility(!IsDead() && !GetCharacterMovement()->IsFalling());
 	HealthBarWidgetComponent->SetRelativeLocation(HealthBarOffset);
 	HealthBarWidgetComponent->SetWidgetClass(HealthBarWidgetClass);
 	if (UGPHealthBarWidget* HealthBarWidget = Cast<UGPHealthBarWidget>(HealthBarWidgetComponent->GetUserWidgetObject()))
 	{
 		HealthBarWidget->SetTargetCharacter(this);
+	}
+}
+
+void AGPEnemyDummy::OnMovementModeChanged(EMovementMode PrevMovementMode, uint8 PreviousCustomMode)
+{
+	Super::OnMovementModeChanged(PrevMovementMode, PreviousCustomMode);
+	// 静态靶子没有跳跃。离地后立即收起屏幕空间血条，不必等掉到 KillZ 才隐藏。
+	if (HealthBarWidgetComponent && GetCharacterMovement())
+	{
+		HealthBarWidgetComponent->SetVisibility(!IsDead() && !GetCharacterMovement()->IsFalling());
 	}
 }
 

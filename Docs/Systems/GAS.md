@@ -1,6 +1,6 @@
 # 阶段二 · GAS 实施清单
 
-每个编号对应一次能独立检查的改动。按 [进度](../Progress.md) 选择编号，只读取对应小节和有关源码。所有路径相对 `Source/GPlan/`。完成后编译 `GPlanEditor Win64 Development`，在 [验收表](../Tests/Combat.md) 记录实际结果，未运行项保持待测。
+每个编号对应一次能独立检查的改动。按 [进度](../Progress.md) 选择编号，只读取对应小节和有关源码。所有路径相对 `Source/GPlan/`。GAS-01 至 05 保留分步实施时的要求，早期过渡方案不要重复实现。实际完成情况以进度和[验收表](../Tests/Combat.md)为准。
 
 ## GAS-01
 
@@ -84,7 +84,7 @@
 - [x] 在 `AGPPlayerController` 绑定 `RadialBurstAction` 的 Started，按 `Ability.RadialBurst` 请求激活。无 Pawn、死亡、结算或重开中不请求。保留松键和取消处理，不动普通射击。
 - [x] 复用骨架的 `SetAssetTags`、`State.Dead` 阻止条件及 `State.RadialBursting`。校验 Avatar、武器、生成参数与弹数。提交成功才执行。蓝图只配数据与表现。
 - [x] 权威端获取当前武器，在水平面均匀计算方向，沿 `SpawnRadius` 偏移并检查中心到生成点的遮挡。复用 `GetBaseDamage()`、`SpawnProjectileAt` 和 GAS-02 伤害 GE。跳过单颗生成失败。至少成功一颗才调用一次 `OnBurstFired`。
-- [x] 正常完成与取消都结束技能，清除激活标签。冷却交给 CommitAbility 和冷却 GE。环射激活时角色暂停连射，维持按键才恢复。普通武器音效与技能表现各自独立。
+- [x] 出弹成功后用 WaitDelay 保留 State.RadialBursting，Cast Duration 默认 1 秒。环射不授予 State.BlockWeaponFire，允许施法期间持续开火、松手或重新开火。失败或取消时清理技能。冷却交给 CommitAbility 和冷却 GE。普通武器音效与技能表现各自独立。
 
 **04A 编辑器配置（UE 5.5）**
 
@@ -110,20 +110,33 @@
 
 **闪避时短暂无敌，结束或打断后可正常受伤。** 入口见 [GPGA_Dodge.cpp](../../Source/GPlan/AbilitySystem/GPGA_Dodge.cpp)。
 
-**单机范围**　位移、无敌、收尾、可选的 Lyra 动画表现。已有输入和冷却 UI，资产由编辑器指定，未接联机预测。
+**单机范围**　位移、无敌、收尾、可选的 Lyra 动画表现。已有输入和冷却 UI，资产由编辑器指定。当前闪避按 ServerOnly 执行，角色多播播放表现。旧版双端已验证静止前闪，新版后撤仅验证单机，未接客户端方向传输和联机预测。
 
-- [x] 控制器 DodgeAction 的 Started 和环射复用 TryActivatePlayerAbility。GetDodgeDirection() 只读当前移动轴，无输入时第一、三人称沿镜头水平前向，俯视角取角色前向。
+- [x] 控制器 DodgeAction 的 Started 和环射复用 TryActivatePlayerAbility。GetDodgeDirection() 只读当前移动轴，无输入时第一、三人称沿镜头水平后方，俯视角沿角色后方。
 - [x] 从当前 Avatar 获取控制器，激活时只取一次方向。检查权威、Avatar 一致、存活、对局、移动组件/模式、水平向量、有限正值参数，以及带 `State.Invulnerable` 的无敌 GE 和有限正时长冷却 GE，再 CommitAbility。保留 `State.Dead` 阻止和 `State.Dodging` 激活标签。
-- [x] 使用 UE 5.5 `UAbilityTask_ApplyRootMotionConstantForce` 通过 CharacterMovement 执行水平位移。覆盖模式 Strength = 距离 / 时长（cm/s），完成速度设为零。任务绑定 OnFinish 后 ReadyForActivation，动态回调带 UFUNCTION。正常结束和失败路径均收尾。
+- [x] 使用 UE 5.5 `UAbilityTask_ApplyRootMotionConstantForce` 通过 CharacterMovement 执行水平位移。Strength = 距离 / 时长 / 曲线均值，StrengthOverTime 传入速度倍率曲线。最后一帧按剩余时间计算，离散步长会造成距离误差。无曲线或采样无效时回退匀速。启用重力，结束只清零水平速度，恢复物理交互。
 - [x] 校验冷却 GE 授予 Cooldown.Dodge。原地序列按角色局部前后左右选择，斜向位移保持原方向。动态 Montage 根据位移时长调速，跳过启用根运动的动画，取消时仅停本次 Montage。FullBody 插槽在动画图最终输出之前。
 - [x] 应用独立时限 GE 授予 `State.Invulnerable`，保存本次句柄。`EndAbility` 统一移除仍有效的本次效果并重置句柄，不会移除其他来源效果。GE 可先于位移自然到期。无 Tick 轮询或直接改位置。
 - [x] PlayerState ASC 跨 Pawn 保留时，`GPPlayerCharacter::UnPossessed` 在旧 Avatar 仍匹配时按技能标签取消闪避，之后才执行原解绑清理。死亡复用 `CancelAllAbilities`，GameMode 结算委托取消本技能。
-- [x] 闪避和环射可以重叠，两者均打断普通连射。最后一个技能结束且开火仍按住才恢复。详见 [D2、E1、E2 记录](../Tests/Combat.md)。
+- [x] 只有闪避授予 State.BlockWeaponFire。最后一个停火来源结束且仍按住才恢复，重叠的环射不延长停火。详见 [D2、E1、E2 记录](../Tests/Combat.md)。
+- [x] 第一人称不切镜，使用 UpperBody 插槽，只混合左右锁骨以下的动作。其他观察者及本机第三人称、俯视角使用 FullBody。所有视角位移都使用同一套时长计算。
 
-**编辑器**　已配置。当前距离 450 cm、位移 0.5 秒、无敌 0.25 秒、冷却 2 秒。详见 [Skydive 配置任务](../Skydive.md)。**完成依据**　E1、E2。
+**编辑器**　已配置。距离 600 cm，关闭 Use Animation Duration，四向统一使用 Dodge Duration 0.75 秒。无敌 0.25 秒，冷却 2 秒。GA_Dodge 的 Dodge Speed Curve 指向同目录的 Curve_DodgeSpeed。横轴 0～1，纵轴非负，当前线性关键点 (0, 0.2)、(0.06, 2.2)、(0.2, 2.2)、(0.54, 0.5)、(1, 0.2)。手臂幅度在 ABP_GPPlayerCharacter 的 GP_AimedPose 后调 Layered Blend per Bone 权重。**完成依据**　E1、E2。
+
+### 闪避手感自测
+
+停止 PIE，打开 `Content/GPlan/AbilitySystem/Abilities/GA_Dodge`，在「类默认值」搜索 Dodge。每轮只改一项，编译后在同一段平地对比，满意再保存。
+
+| 想调什么 | 修改位置 | 影响 |
+|---|---|---|
+| 动作和位移总时长 | 取消 Use Animation Duration，Dodge Duration 填 0.75 秒 | 所有方向按指定时间结束，动画播放速度跟着变。重新勾选恢复各方向原速 |
+| 位移距离 | Dodge Distance（厘米） | 时长不变时，距离越远速度越快 |
+| 起步爆发与收势 | 打开 Curve_DodgeSpeed，调整曲线形状 | 横轴为总时长的比例，改变总时长无需重画曲线 |
+| 无敌时间和冷却 | GE_Invulnerable_Dodge、GE_Cooldown_Dodge 的 Duration Magnitude | 与位移时长分开配置 |
 
 ## GAS-06
 
-- [ ] 执行 [完整验收表](../Tests/Combat.md)。为伤害边界、同帧致死、环射方向等可重复逻辑增加 UE 自动化测试，调用实际生产代码，记录用例名和结果。
-- [ ] 构建 Editor 和 Game，记录未测项。清理失效 TODO 与过渡路径，更新架构文档的真实调用链。
-- [ ] 写一页迁移复盘，说明旧路径、迁移动机、HP 唯一来源、死亡防重和实际排查过的一个问题。完整联机验收放到后续阶段。
+- [x] 新增 5 项战斗自动化，与 3 项闪避测试全部通过。已跑单机组合和死亡打断，见[回归记录](../Tests/Combat.md#gas-06-回归)。
+- [x] 构建 Editor 和 Game，核对[真实调用链](../Architecture.md)。源码未发现失效 TODO。旧 HealthComponent 兼容子对象保留，AnyDamage 入口已关闭。
+- [x] 完成[迁移复盘](GAS-Retrospective.md)。完整联机验收放到后续阶段。
+- [ ] 按[验收表](../Tests/Combat.md)补剩余场景。优先在首个远程敌人接入后测试射击遮挡、受伤后创建血条、失败界面和重开。换 Pawn、独立无敌 GE 与取消另测。

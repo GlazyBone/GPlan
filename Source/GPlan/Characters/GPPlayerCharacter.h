@@ -11,6 +11,9 @@
 
 class UGPWeaponComponent;
 class UGameplayAbility;
+class UAnimInstance;
+class UAnimMontage;
+class UAnimSequence;
 struct FGameplayTag;
 
 //相机模式枚举
@@ -89,12 +92,16 @@ public:
 	//武器停火
 	void StopWeaponFire();
 
+	/** 由权威端通知各观察者播放闪避。空序列表示取消，只停当前闪避蒙太奇。 */
+	UFUNCTION(NetMulticast, Reliable)
+	void MulticastDodgeAnimation(UAnimSequence* Sequence, FName Slot, float Duration);
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
-	virtual void CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult) override;
 	virtual void PossessedBy(AController* NewController) override;
 	virtual void UnPossessed() override;
+	virtual void NotifyControllerChanged() override;
 	virtual void OnRep_PlayerState() override;
 	virtual void OnDeathStarted(AActor* DamageInstigator, AActor* DamageCauser) override;
 
@@ -114,13 +121,13 @@ protected:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Abilities")
 	TArray<TSubclassOf<UGameplayAbility>> StartupAbilities;
 
-	/** 技能收尾后恢复普通连射的间隔（秒）。环射在同一帧内结束，也要留出停火窗口。 */
-	UPROPERTY(EditDefaultsOnly, Category = "Combat", meta = (ClampMin = "0.01"))
-	float FireResumeDelay = 0.1f;
-
 	/** 第一人称相机配置 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Camera|Modes")
 	FGPCameraModeSettings FPCameraSettings;
+
+	/** 本机第一人称闪避只进入双臂分层，设为 None 可关闭手臂动作。 */
+	UPROPERTY(EditDefaultsOnly, Category = "Camera|Modes")
+	FName FirstPersonDodgeSlot = TEXT("UpperBody");
 
 	/** 第三人称相机配置 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Camera|Modes")
@@ -145,18 +152,15 @@ protected:
 private:
 	void InitializePlayerAbilityActorInfo();
 	void BindCombatTags(UAbilitySystemComponent* ASC);
-	void HandleCombatTagChanged(FGameplayTag Tag, int32 NewCount);
+	void HandleFireBlockChanged(FGameplayTag Tag, int32 NewCount);
 	void SetWeaponFiring(bool bShouldFire);
-	void ResumeWeaponFire();
 	TWeakObjectPtr<UAbilitySystemComponent> CombatTagASC;
-	FTimerHandle FireResumeTimer;
 	bool bFireHeld = false;
-	bool bSkillBlocksFire = false;
+	bool bWeaponFireBlocked = false;
 
-	/** 闪避时用胶囊作为镜头位置参考，结束后平滑回到颈部。 */
-	FVector DodgeViewOffset = FVector::ZeroVector;
-	float DodgeViewWeight = 0.f;
-	bool bDodgeViewActive = false;
+	bool IsLocalFirstPerson() const;
+	TWeakObjectPtr<UAnimInstance> DodgeAnimInstance;
+	TWeakObjectPtr<UAnimMontage> DodgeMontage;
 
 	//获取指定模式的配置
 	FGPCameraModeSettings GetCameraSettingsForMode(EGPCameraMode Mode) const;

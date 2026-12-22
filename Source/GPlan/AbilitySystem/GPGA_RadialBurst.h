@@ -15,6 +15,9 @@ class GPLAN_API UGPGA_RadialBurst : public UGameplayAbility
 public:
 	UGPGA_RadialBurst(const FObjectInitializer& ObjectInitializer);
 
+	/** 从世界 +X 向 +Y 均分水平圆周。调用方保证 0 <= Index < Count。 */
+	static FVector GetProjectileDirection(int32 Index, int32 Count);
+
 protected:
 	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 		const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
@@ -27,7 +30,15 @@ protected:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RadialBurst", meta = (ClampMin = "0.0", Units = "cm"))
 	float SpawnRadius = 60.0f;
 
+	/** 出弹后的施法时长（秒），供左手动作使用，期间允许普通射击。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RadialBurst", meta = (ClampMin = "0.0"))
+	float CastDuration = 1.0f;
+
 	/** 一轮至少成功生成一颗弹丸后调用一次，供蓝图播放中心特效和音效。 */
 	UFUNCTION(BlueprintImplementableEvent, BlueprintCosmetic, Category = "RadialBurst")
 	void OnBurstFired(FVector BurstCenter);
+
+private:
+	UFUNCTION()
+	void OnBurstFinished();
 };

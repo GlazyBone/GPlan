@@ -23,6 +23,7 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void OnMovementModeChanged(EMovementMode PrevMovementMode, uint8 PreviousCustomMode) override;
 	virtual void OnDeathStarted(AActor* DamageInstigator, AActor* DamageCauser) override;
 
 protected:

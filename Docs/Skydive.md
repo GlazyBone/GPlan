@@ -66,7 +66,7 @@
 1. 在 /Game/GPlan/AbilitySystem/Effects 下创建两个 GameplayEffect 子类。Duration Policy 均为 Has Duration。通过 Components → Grant Tags to Target Actor → Add Tags → Added 分别授予一个标签，不能填在 Asset Tags。
    GE_Cooldown_Dodge 为 2 秒，仅授予 Cooldown.Dodge。
    GE_Invulnerable_Dodge 为 0.25 秒，仅授予 State.Invulnerable。
-2. 在 /Game/GPlan/AbilitySystem/Abilities 创建继承 GPGA_Dodge 的 GA_Dodge。Cooldown Gameplay Effect Class 选 GE_Cooldown_Dodge，Invulnerability Effect Class 选 GE_Invulnerable_Dodge。Dodge Distance 450，Dodge Duration 0.5。不要写 Activate Ability 蓝图。
+2. 在 /Game/GPlan/AbilitySystem/Abilities 创建继承 GPGA_Dodge 的 GA_Dodge。Cooldown Gameplay Effect Class 选 GE_Cooldown_Dodge，Invulnerability Effect Class 选 GE_Invulnerable_Dodge。Dodge Distance 600，关闭 Use Animation Duration，Dodge Duration 0.75。Dodge Speed Curve 选同目录的 Curve_DodgeSpeed。不要写 Activate Ability 蓝图。
    在 GA_Dodge 的 Dodge / Animation 里，将 Dash Forward、Dash Backward、Dash Left、Dash Right 分别设置为 /Game/Characters/Heroes/Mannequin/Animations/Actions 下对应的 MM_Dash_Forward、MM_Dash_Backward、MM_Dash_Left、MM_Dash_Right 动画序列。不要选 AM_ 开头的 Montage 或 LoadingScreen 版本。Dodge Slot 使用 FullBody。若找不到匹配项，留空并记录，不改骨架或动画蓝图。
 3. 在 /Game/GPlan/Input/Actions 建布尔型 IA_Dodge。在 IMC_Default 增加 Left Shift，若已被占用就报告冲突，不替换已有映射。在 BP_GPPlayerController 的 Dodge Action 指定 IA_Dodge。在 BP_GPPlayerCharacter 的 Startup Abilities 末尾追加一次 GA_Dodge，保留 GA_RadialBurst。
 4. 在 /Game/GPlan/UI/WBP_SkillBar 里复制现有环射冷却控件实例，放到旁边，只有新实例的 Cooldown Tag 改成 Cooldown.Dodge。保留原实例的 Cooldown.RadialBurst。不要改 WBP_SkillCooldown 类默认值和事件图。
