@@ -75,3 +75,6 @@ DerivedDataCache/*
 
 # 本地保留 UE 资源，不上传公开仓库
 /Content/
+/Docs/
+/AGENTS.md
+/.cursor/mcp.json
