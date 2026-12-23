@@ -9,6 +9,9 @@
 #include "GameFramework/Character.h"
 #include "Engine/LocalPlayer.h"
 #include "Characters/GPPlayerCharacter.h"
+#include "Combat/GPWeaponTypes.h"
+#include "Combat/GPWeaponComponent.h"
+#include "UI/GPAmmoWidget.h"
 #include "Characters/GPCharacterBase.h"
 #include "UI/GPHealthBarWidget.h"
 #include "UI/GPMatchResultWidget.h"
@@ -31,6 +34,12 @@ void AGPPlayerController::BeginPlay()
 {
 	Super::BeginPlay();
 	GetOnNewPawnNotifier().AddUObject(this, &AGPPlayerController::HandlePawnChanged);
+	if (IsLocalController() && AmmoWidgetClass && !bMatchEnded)
+	{
+		AmmoWidget = CreateWidget<UGPAmmoWidget>(this, AmmoWidgetClass);
+		if (AmmoWidget) { AmmoWidget->AddToViewport(); }
+	}
+	HandlePawnChanged(GetPawn());
 	if (IsLocalController())
 	{
 		if (AGPGameMode* GameMode = GetWorld() ? GetWorld()->GetAuthGameMode<AGPGameMode>() : nullptr)
@@ -108,6 +117,12 @@ void AGPPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 		SkillBar->RemoveFromParent();
 		SkillBar = nullptr;
 	}
+	if (AmmoWidget)
+	{
+		AmmoWidget->SetTargetWeapons(nullptr);
+		AmmoWidget->RemoveFromParent();
+		AmmoWidget = nullptr;
+	}
 	if (PlayerHealthBar)
 	{
 		PlayerHealthBar->SetTargetCharacter(nullptr);
@@ -120,6 +135,11 @@ void AGPPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 void AGPPlayerController::HandlePawnChanged(APawn* InPawn)
 {
 	UpdatePlayerHealthBar(Cast<AGPCharacterBase>(InPawn));
+	if (AmmoWidget)
+	{
+		AGPPlayerCharacter* PlayerCharacter = Cast<AGPPlayerCharacter>(InPawn);
+		AmmoWidget->SetTargetWeapons(!bMatchEnded && PlayerCharacter ? PlayerCharacter->GetWeaponComponent() : nullptr);
+	}
 }
 
 void AGPPlayerController::UpdatePlayerHealthBar(AGPCharacterBase* InCharacter)
@@ -175,6 +195,27 @@ void AGPPlayerController::SetupInputComponent()
 			//输入取消时也停止开火
 			EnhancedInputComponent->BindAction(FireAction, ETriggerEvent::Canceled, this, &AGPPlayerController::Input_StopFire);
 		}
+		if (SelectPistolAction)
+		{
+			EnhancedInputComponent->BindAction(SelectPistolAction, ETriggerEvent::Started, this, &AGPPlayerController::Input_SelectPistol);
+		}
+		if (SelectRifleAction)
+		{
+			EnhancedInputComponent->BindAction(SelectRifleAction, ETriggerEvent::Started, this, &AGPPlayerController::Input_SelectRifle);
+		}
+		if (SelectShotgunAction)
+		{
+			EnhancedInputComponent->BindAction(SelectShotgunAction, ETriggerEvent::Started, this, &AGPPlayerController::Input_SelectShotgun);
+		}
+		if (CycleWeaponAction)
+		{
+			// 滚轮可连续两帧产生增量，每次 Triggered 都读取本帧方向。
+			EnhancedInputComponent->BindAction(CycleWeaponAction, ETriggerEvent::Triggered, this, &AGPPlayerController::Input_CycleWeapon);
+		}
+		if (ReloadAction)
+		{
+			EnhancedInputComponent->BindAction(ReloadAction, ETriggerEvent::Started, this, &AGPPlayerController::Input_Reload);
+		}
 		//切换相机
 		if (ToggleCameraAction)
 		{
@@ -194,6 +235,41 @@ void AGPPlayerController::SetupInputComponent()
 		}
 	}
 
+}
+
+AGPPlayerCharacter* AGPPlayerController::GetWeaponInputCharacter() const
+{
+	return bMatchEnded || bRestarting ? nullptr : Cast<AGPPlayerCharacter>(GetPawn());
+}
+
+void AGPPlayerController::Input_SelectPistol()
+{
+	if (AGPPlayerCharacter* PlayerCharacter = GetWeaponInputCharacter()) { PlayerCharacter->SelectWeapon(EGPWeaponType::Pistol); }
+}
+
+void AGPPlayerController::Input_Reload()
+{
+	if (AGPPlayerCharacter* PlayerCharacter = GetWeaponInputCharacter())
+	{
+		PlayerCharacter->GetWeaponComponent()->RequestReload();
+	}
+}
+
+void AGPPlayerController::Input_SelectRifle()
+{
+	if (AGPPlayerCharacter* PlayerCharacter = GetWeaponInputCharacter()) { PlayerCharacter->SelectWeapon(EGPWeaponType::Rifle); }
+}
+
+void AGPPlayerController::Input_SelectShotgun()
+{
+	if (AGPPlayerCharacter* PlayerCharacter = GetWeaponInputCharacter()) { PlayerCharacter->SelectWeapon(EGPWeaponType::Shotgun); }
+}
+
+void AGPPlayerController::Input_CycleWeapon(const FInputActionValue& Value)
+{
+	const float Delta = Value.Get<float>();
+	if (Delta == 0.0f || !FMath::IsFinite(Delta)) { return; }
+	if (AGPPlayerCharacter* PlayerCharacter = GetWeaponInputCharacter()) { PlayerCharacter->CycleWeapon(Delta > 0.0f); }
 }
 
 void AGPPlayerController::Input_RadialBurst()
@@ -365,6 +441,7 @@ void AGPPlayerController::ShowMatchResult(bool bWon, int32 FinalKills)
 {
 	if (!IsLocalController() || bMatchEnded) { return; }
 	bMatchEnded = true;
+	if (AmmoWidget) { AmmoWidget->SetTargetWeapons(nullptr); }
 	if (SkillBar) { SkillBar->SetVisibility(ESlateVisibility::Collapsed); }
 	if (AGPPlayerCharacter* PlayerCharacter = Cast<AGPPlayerCharacter>(GetPawn()))
 	{
@@ -409,5 +486,6 @@ void AGPPlayerController::RequestRestart()
 	const FString CurrentLevel = UGameplayStatics::GetCurrentLevelName(this, true);
 	if (CurrentLevel.IsEmpty()) { return; }
 	bRestarting = true;
+	if (AGPPlayerState* State = GetPlayerState<AGPPlayerState>()) { State->ResetWeaponCheckpoints(); }
 	UGameplayStatics::OpenLevel(this, FName(*CurrentLevel));
 }

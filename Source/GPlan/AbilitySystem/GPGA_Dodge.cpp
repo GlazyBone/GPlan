@@ -24,6 +24,43 @@ UGPGA_Dodge::UGPGA_Dodge(const FObjectInitializer& ObjectInitializer)
 	ActivationBlockedTags.AddTag(GPGameplayTags::State_Dead);
 	ActivationOwnedTags.AddTag(GPGameplayTags::State_Dodging);
 	ActivationOwnedTags.AddTag(GPGameplayTags::State_BlockWeaponFire);
+	ActivationOwnedTags.AddTag(GPGameplayTags::State_BlockWeaponReload);
+}
+
+bool UGPGA_Dodge::HasValidDodgeEffects(FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo) const
+{
+	const UGameplayEffect* Invulnerability = InvulnerabilityEffectClass ? InvulnerabilityEffectClass->GetDefaultObject<UGameplayEffect>() : nullptr;
+	const UGameplayEffect* Cooldown = GetCooldownGameplayEffect();
+	if (!ActorInfo || !Invulnerability || !Cooldown
+		|| Invulnerability->DurationPolicy != EGameplayEffectDurationType::HasDuration
+		|| Cooldown->DurationPolicy != EGameplayEffectDurationType::HasDuration
+		|| !Invulnerability->GetGrantedTags().HasTagExact(GPGameplayTags::State_Invulnerable)
+		|| !Cooldown->GetGrantedTags().HasTagExact(GPGameplayTags::Cooldown_Dodge)) { return false; }
+	float InvulnerabilityDuration = 0.f, CooldownDuration = 0.f;
+	const float Level = GetAbilityLevel(Handle, ActorInfo);
+	return Invulnerability->DurationMagnitude.GetStaticMagnitudeIfPossible(Level, InvulnerabilityDuration)
+		&& Cooldown->DurationMagnitude.GetStaticMagnitudeIfPossible(Level, CooldownDuration)
+		&& FMath::IsFinite(InvulnerabilityDuration) && InvulnerabilityDuration > 0.f
+		&& FMath::IsFinite(CooldownDuration) && CooldownDuration > 0.f;
+}
+
+bool UGPGA_Dodge::CanActivateAbility(const FGameplayAbilitySpecHandle Handle,
+	const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags,
+	const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const
+{
+	if (!Super::CanActivateAbility(Handle, ActorInfo, SourceTags, TargetTags, OptionalRelevantTags)) { return false; }
+	const AGPPlayerCharacter* Character = ActorInfo ? Cast<AGPPlayerCharacter>(ActorInfo->AvatarActor.Get()) : nullptr;
+	const AGPPlayerController* Controller = Character ? Cast<AGPPlayerController>(Character->GetController()) : nullptr;
+	const AGPGameMode* Mode = Character && Character->GetWorld() ? Character->GetWorld()->GetAuthGameMode<AGPGameMode>() : nullptr;
+	const UCharacterMovementComponent* Movement = Character ? Character->GetCharacterMovement() : nullptr;
+	if (!Character || !Character->HasAuthority() || !Character->CanUseWeapon() || !Controller || !Mode
+		|| !Movement || Movement->MovementMode == MOVE_None || !HasValidDodgeEffects(Handle, ActorInfo))
+	{
+		UE_LOG(LogGP, Warning, TEXT("[%s] 闪避状态或无敌和冷却配置无效"), *GetNameSafe(Character));
+		return false;
+	}
+	const FVector Direction = Controller->GetDodgeDirection();
+	return !Direction.ContainsNaN() && !Direction.IsNearlyZero();
 }
 
 void UGPGA_Dodge::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
@@ -44,27 +81,14 @@ void UGPGA_Dodge::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const
 	const float MeanSpeed = GPDodgeMotion::GetMeanSpeedMultiplier(DodgeSpeedCurve);
 	UCurveFloat* SpeedCurve = MeanSpeed > KINDA_SMALL_NUMBER ? DodgeSpeedCurve.Get() : nullptr;
 	const float DodgeSpeed = GPDodgeMotion::GetSpeed(DodgeDistance, Duration) / (SpeedCurve ? MeanSpeed : 1.f);
-	const UGameplayEffect* EffectDefault = InvulnerabilityEffectClass ? InvulnerabilityEffectClass->GetDefaultObject<UGameplayEffect>() : nullptr;
-	const UGameplayEffect* CooldownDefault = GetCooldownGameplayEffect();
 	const float AbilityLevel = ActorInfo ? GetAbilityLevel(Handle, ActorInfo) : 0.0f;
-	float InvulnerabilityDuration = 0.0f;
-	float CooldownDuration = 0.0f;
-	const bool bValidInvulnerabilityDuration = EffectDefault && EffectDefault->DurationMagnitude.GetStaticMagnitudeIfPossible(AbilityLevel, InvulnerabilityDuration);
-	const bool bValidCooldownDuration = CooldownDefault && CooldownDefault->DurationMagnitude.GetStaticMagnitudeIfPossible(AbilityLevel, CooldownDuration);
 	const bool bValid = Character && ASC && ASC->GetAvatarActor() == Character && Character->HasAuthority() && GameMode
 		&& !Character->IsDead()
 		&& Movement && ActorInfo->MovementComponent.Get() == Movement && Movement->MovementMode != MOVE_None
-		&& !DodgeDirection.ContainsNaN() && !DodgeDirection.IsNearlyZero() && FMath::IsFinite(DodgeSpeed) && DodgeSpeed > 0.f
-		&& EffectDefault && EffectDefault->DurationPolicy == EGameplayEffectDurationType::HasDuration
-		&& EffectDefault->GetGrantedTags().HasTagExact(GPGameplayTags::State_Invulnerable)
-		&& bValidInvulnerabilityDuration && FMath::IsFinite(InvulnerabilityDuration) && InvulnerabilityDuration > 0.0f
-		&& CooldownDefault && CooldownDefault->DurationPolicy == EGameplayEffectDurationType::HasDuration
-		&& CooldownDefault->GetGrantedTags().HasTagExact(GPGameplayTags::Cooldown_Dodge)
-		&& bValidCooldownDuration && FMath::IsFinite(CooldownDuration) && CooldownDuration > 0.0f;
+		&& !DodgeDirection.ContainsNaN() && !DodgeDirection.IsNearlyZero() && FMath::IsFinite(DodgeSpeed) && DodgeSpeed > 0.f;
 	if (!bValid)
 	{
-		UE_LOG(LogGP, Warning, TEXT("[%s] 闪避参数或状态无效，请检查移动组件、无敌和冷却 GE 的标签及时长：%s / %s"),
-			*GetNameSafe(Character), *GetNameSafe(EffectDefault), *GetNameSafe(CooldownDefault));
+		UE_LOG(LogGP, Warning, TEXT("[%s] 闪避参数或移动状态无效"), *GetNameSafe(Character));
 		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
 		return;
 	}
@@ -159,11 +183,17 @@ void UGPGA_Dodge::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGam
 		BoundGameMode->OnMatchEnded.RemoveDynamic(this, &UGPGA_Dodge::OnMatchEnded);
 	}
 	BoundGameMode.Reset();
-	// 结束时只收住本次冲刺的水平速度，保留上升或下落速度。
+	// 仅在地面正常结束时衔接当前输入。途中仍锁定起始方向，松手、空中或取消时不续速。
 	if (UCharacterMovementComponent* Movement = DodgeMovement.Get())
 	{
-		Movement->Velocity.X = 0.f;
-		Movement->Velocity.Y = 0.f;
+		FVector ExitVelocity = FVector::ZeroVector;
+		if (!bWasCancelled && Movement->IsMovingOnGround() && DodgeExitSpeedRatio > 0.f)
+		{
+			const float Speed = Movement->GetMaxSpeed() * Movement->GetAnalogInputModifier();
+			ExitVelocity = Movement->GetCurrentAcceleration().GetSafeNormal2D() * (Speed * FMath::Min(DodgeExitSpeedRatio, 1.f));
+		}
+		Movement->Velocity.X = ExitVelocity.X;
+		Movement->Velocity.Y = ExitVelocity.Y;
 		Movement->bEnablePhysicsInteraction = bRestorePhysicsInteraction;
 		if (bWasCancelled)
 		{

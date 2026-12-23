@@ -8,7 +8,9 @@
 #include "Characters/GPPlayerCharacter.h"
 #include "Combat/GPWeaponComponent.h"
 #include "Combat/GPWeaponBase.h"
+#include "Combat/GPProjectile.h"
 #include "Framework/GPGameMode.h"
+#include "Framework/GPPlayerState.h"
 #include "Engine/World.h"
 #include "CollisionQueryParams.h"
 #include "GPlan.h"
@@ -20,6 +22,26 @@ UGPGA_RadialBurst::UGPGA_RadialBurst(const FObjectInitializer& ObjectInitializer
 	SetAssetTags(FGameplayTagContainer(GPGameplayTags::Ability_RadialBurst));
 	ActivationBlockedTags.AddTag(GPGameplayTags::State_Dead);
 	ActivationOwnedTags.AddTag(GPGameplayTags::State_RadialBursting);
+	ActivationOwnedTags.AddTag(GPGameplayTags::State_BlockWeaponReload);
+}
+
+bool UGPGA_RadialBurst::CanActivateAbility(const FGameplayAbilitySpecHandle Handle,
+	const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags,
+	const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const
+{
+	const AGPPlayerState* State = ActorInfo ? Cast<AGPPlayerState>(ActorInfo->OwnerActor.Get()) : nullptr;
+	if (!State || !State->CanUseRadialBurst()) { return false; }
+	if (!Super::CanActivateAbility(Handle, ActorInfo, SourceTags, TargetTags, OptionalRelevantTags)) { return false; }
+	// 无效配置不能短暂授予占手标签，否则会打断正在进行的换弹。
+	if (!BurstProjectileClass || !FMath::IsFinite(BurstDamage) || BurstDamage < 0.0f)
+	{
+		UE_LOG(LogGP, Warning, TEXT("[%s] 环射弹丸类或伤害配置无效"), *GetNameSafe(this));
+		return false;
+	}
+	const AGPPlayerCharacter* Character = Cast<AGPPlayerCharacter>(ActorInfo->AvatarActor.Get());
+	const AGPGameMode* Mode = Character && Character->GetWorld() ? Character->GetWorld()->GetAuthGameMode<AGPGameMode>() : nullptr;
+	return Character && Character->HasAuthority() && !Character->IsDead() && (!Mode || !Mode->IsMatchEnded())
+		&& ProjectileCount > 0 && FMath::IsFinite(SpawnRadius) && SpawnRadius >= 0.f;
 }
 
 FVector UGPGA_RadialBurst::GetProjectileDirection(int32 Index, int32 Count)
@@ -38,7 +60,7 @@ void UGPGA_RadialBurst::ActivateAbility(const FGameplayAbilitySpecHandle Handle,
 	UGPWeaponComponent* WeaponComponent = Character ? Character->FindComponentByClass<UGPWeaponComponent>() : nullptr;
 	AGPWeaponBase* Weapon = WeaponComponent ? WeaponComponent->GetCurrentWeapon() : nullptr;
 	const bool bValid = Character && ASC && ASC->GetAvatarActor() == Character && Character->HasAuthority()
-		&& !Character->IsDead() && ProjectileCount > 0 && FMath::IsFinite(SpawnRadius) && SpawnRadius >= 0.0f && Weapon;
+		&& !Character->IsDead() && ProjectileCount > 0 && FMath::IsFinite(SpawnRadius) && SpawnRadius >= 0.0f;
 	AGPGameMode* GameMode = Character && Character->GetWorld() ? Character->GetWorld()->GetAuthGameMode<AGPGameMode>() : nullptr;
 	if (!bValid || (GameMode && GameMode->IsMatchEnded()) || !CommitAbility(Handle, ActorInfo, ActivationInfo))
 	{
@@ -50,18 +72,23 @@ void UGPGA_RadialBurst::ActivateAbility(const FGameplayAbilitySpecHandle Handle,
 	int32 SpawnedCount = 0;
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(GPRadialBurstSpawn), false);
 	QueryParams.AddIgnoredActor(Character);
-	QueryParams.AddIgnoredActor(Weapon);
+	if (IsValid(Weapon)) { QueryParams.AddIgnoredActor(Weapon); }
+	// 只在环射出生点查询中排除在途弹丸，仍检查弹丸后面的墙体。
+	FCollisionResponseParams SpawnResponses;
+	SpawnResponses.CollisionResponse.SetResponse(ECC_GameTraceChannel2, ECR_Ignore); // PlayerProjectile
+	SpawnResponses.CollisionResponse.SetResponse(ECC_GameTraceChannel3, ECR_Ignore); // EnemyProjectile
 	for (int32 Index = 0; Index < ProjectileCount; ++Index)
 	{
 		const FVector Direction = GetProjectileDirection(Index, ProjectileCount);
 		const FVector SpawnLocation = Center + Direction * SpawnRadius;
 		FHitResult Obstruction;
 		if (SpawnRadius > KINDA_SMALL_NUMBER && Character->GetWorld()->LineTraceSingleByChannel(
-			Obstruction, Center, SpawnLocation, ECC_Visibility, QueryParams))
+			Obstruction, Center, SpawnLocation, ECC_Visibility, QueryParams, SpawnResponses))
 		{
 			continue;
 		}
-		if (Weapon->SpawnProjectileAt(SpawnLocation, Direction, Weapon->GetBaseDamage()))
+		if (AGPProjectile::SpawnProjectile(Character->GetWorld(), BurstProjectileClass, SpawnLocation,
+			Direction, BurstDamage, Character, Character))
 		{
 			++SpawnedCount;
 		}

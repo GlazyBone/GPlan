@@ -11,6 +11,7 @@
 #include "TimerManager.h"
 #include "GameFramework/PlayerController.h"
 #include "Characters/GPPlayerCharacter.h"
+#include "Combat/GPWeaponComponent.h"
 #include "CollisionQueryParams.h"
 #include "GPlan.h"
 
@@ -51,6 +52,18 @@ FVector AGPWeaponBase::GetMuzzleLocation() const
 	return WeaponMesh->GetSocketLocation(MuzzleSocketName);
 }
 
+bool AGPWeaponBase::HasProjectileClass() const
+{
+	return ProjectileClass != nullptr;
+}
+
+bool AGPWeaponBase::TryGetMuzzleLocation(FVector& OutLocation) const
+{
+	if (!WeaponMesh || !WeaponMesh->DoesSocketExist(MuzzleSocketName)) { return false; }
+	OutLocation = WeaponMesh->GetSocketLocation(MuzzleSocketName);
+	return !OutLocation.ContainsNaN();
+}
+
 FRotator AGPWeaponBase::GetAimRotation() const
 {
 	//获取武器的持有者
@@ -70,23 +83,30 @@ FRotator AGPWeaponBase::GetAimRotation() const
 
 void AGPWeaponBase::FireOnce()
 {
+	if (!GetWorld()) { return; }
+	const AGPPlayerCharacter* Player = Cast<AGPPlayerCharacter>(GetOwner());
+	if (UGPWeaponComponent* Weapons = Player ? Player->GetWeaponComponent() : nullptr;
+		Weapons && (Weapons->bUsePlayerHitscan || Weapons->UsesPlayerAmmo()))
+	{
+		Weapons->FirePlayerShot(this);
+		return;
+	}
+	FireProjectileShot(Player);
+}
+
+bool AGPWeaponBase::FireProjectileShot(const AGPPlayerCharacter* PlayerCharacter)
+{
 	if (!ProjectileClass)
 	{
 		UE_LOG(LogGP, Warning, TEXT("%s未配置子弹类"), *GetName());
-		return;
+		return false;
 	}
-
-	//会被Timer回调所以要判空
-	if (!GetWorld()) { return; }
 
 	//获取实际枪口位置
 	const FVector SpawnLocation = GetMuzzleLocation();
 
 	//初始化射击方向
 	FVector ShotDirection = FVector::ZeroVector;
-
-	//获取武器拥有者对应的玩家角色
-	const AGPPlayerCharacter* PlayerCharacter = Cast<AGPPlayerCharacter>(GetOwner());
 
 	if (PlayerCharacter)
 	{
@@ -97,7 +117,7 @@ void AGPWeaponBase::FireOnce()
 		{
 			//俯视角没有命中有效世界目标时，不生成投射物
 			UE_LOG(LogGP, Verbose, TEXT("[%s] 当前没有有效瞄准目标，取消本次射击"), *GetName());
-			return;
+			return false;
 		}
 
 		if (PlayerCharacter->IsTopDownCameraMode())
@@ -148,12 +168,18 @@ void AGPWeaponBase::FireOnce()
 		ShotDirection = ShotDirection.GetSafeNormal();
 	}
 
-	//普通开火与技能共用生成入口，表现仍只由普通开火调用侧播放。
-	if (!SpawnProjectileAt(SpawnLocation, ShotDirection, BaseDamage))
-	{
-		return;
-	}
+	return FireSingleAt(SpawnLocation, ShotDirection);
+}
 
+bool AGPWeaponBase::FireSingleAt(FVector InLocation, FVector InDirection)
+{
+	if (!SpawnProjectileAt(InLocation, InDirection, BaseDamage)) { return false; }
+	PlayFireEffects();
+	return true;
+}
+
+void AGPWeaponBase::PlayFireEffects()
+{
 	//获取枪口世界变换，用于播放枪口音效和特效
 	FTransform MuzzleTransform = GetActorTransform();
 
@@ -174,21 +200,12 @@ void AGPWeaponBase::FireOnce()
 		UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, MuzzleFire, MuzzleTransform.GetLocation(),
 			MuzzleTransform.Rotator(), FVector::OneVector, true, true, ENCPoolMethod::None, true);
 	}
-
 }
 
 AGPProjectile* AGPWeaponBase::SpawnProjectileAt(FVector InLocation, FVector InDirection, float InDamage)
 {
-	if (!GetWorld() || !ProjectileClass || InDirection.IsNearlyZero()) { return nullptr; }
-
-	AGPProjectile* Projectile = GetWorld()->SpawnActorDeferred<AGPProjectile>(
-		ProjectileClass, FTransform(InDirection.Rotation(), InLocation), this, Cast<APawn>(GetOwner()),
-		ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
-	if (!Projectile) { return nullptr; }
-
-	Projectile->InitProjectile(InDamage);
-	UGameplayStatics::FinishSpawningActor(Projectile, Projectile->GetActorTransform());
-	return IsValid(Projectile) ? Projectile : nullptr;
+	return AGPProjectile::SpawnProjectile(GetWorld(), ProjectileClass, InLocation, InDirection,
+		InDamage, this, Cast<APawn>(GetOwner()));
 }
 
 
@@ -205,7 +222,11 @@ void AGPWeaponBase::StartFire()
 	FireOnce();
 
 	//启动循环定时器（Timer回调）：每隔FireRate秒重复执行 Fire()，直到松开扳机
-	GetWorld()->GetTimerManager().SetTimer(FireTimerHandle, this, &AGPWeaponBase::FireOnce, FireRate, true);
+	// 首发可能打空弹匣并同步停火。
+	if (bIsFiring)
+	{
+		GetWorld()->GetTimerManager().SetTimer(FireTimerHandle, this, &AGPWeaponBase::FireOnce, FireRate, true);
+	}
 
 }
 
@@ -217,4 +238,3 @@ void AGPWeaponBase::StopFire()
 	//标记为停止开火
 	bIsFiring = false;
 }
-

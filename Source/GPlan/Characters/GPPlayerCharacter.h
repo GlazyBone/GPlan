@@ -4,26 +4,20 @@
 
 #include "CoreMinimal.h"
 #include "Characters/GPCharacterBase.h"
+#include "Framework/GPCampaignProgress.h"
 #include "Logging/LogMacros.h"
 #include "GPPlayerCharacter.generated.h"
 
 
 
 class UGPWeaponComponent;
+enum class EGPWeaponType : uint8;
+class AGPPlayerState;
 class UGameplayAbility;
 class UAnimInstance;
 class UAnimMontage;
 class UAnimSequence;
 struct FGameplayTag;
-
-//相机模式枚举
-UENUM(BlueprintType)
-enum class EGPCameraMode : uint8
-{
-	FirstPerson,
-	ThirdPerson,
-	TopDown
-};
 
 //相机模式配置结构体
 USTRUCT(BlueprintType)
@@ -75,6 +69,9 @@ public:
 	/** 获取世界瞄准点，俯视角使用鼠标位置射线。 */
 	bool GetAimTargetLocation(FVector& OutAimPoint) const;
 
+	/** 返回当前准星或鼠标位置的世界射线，不进行碰撞查询。 */
+	bool GetWeaponAimRay(FVector& OutOrigin, FVector& OutDirection) const;
+
 	/** 切换相机模式 */
 	UFUNCTION(BlueprintCallable, Category = "Camera")
 	void ToggleCameraMode();
@@ -82,6 +79,9 @@ public:
 	/** 应用相机模式 */
 	UFUNCTION(BlueprintCallable, Category = "Camera")
 	void SetCameraMode(EGPCameraMode NewMode);
+
+	/** 检查点重生完成后恢复本机镜头，不重放首次解锁的过渡。 */
+	void RestoreCheckpointCamera();
 
 	//设置瞄准状态
 	void SetIsAiming(bool bNewIsAiming);
@@ -91,6 +91,22 @@ public:
 
 	//武器停火
 	void StopWeaponFire();
+
+	/** 处理玩家选择意图。失败时保留开火和瞄准状态。 */
+	bool SelectWeapon(EGPWeaponType Type);
+
+	/** 按已持有的枪型选择相邻武器。 */
+	bool CycleWeapon(bool bForward);
+
+	/** 由组件在成功装备后、广播通知前调用。 */
+	void HandleWeaponEquipped();
+	UGPWeaponComponent* GetWeaponComponent() const { return WeaponComponent; }
+	/** 控制权、死亡与结算边界供武器异步回调重新检查。 */
+	bool CanUseWeapon() const;
+	bool IsWeaponReloadBlocked() const { return bWeaponReloadBlocked; }
+	bool IsWeaponFireBlocked() const { return bWeaponFireBlocked; }
+	void RefreshWeaponActions();
+	void HandleReloadStarted();
 
 	/** 由权威端通知各观察者播放闪避。空序列表示取消，只停当前闪避蒙太奇。 */
 	UFUNCTION(NetMulticast, Reliable)
@@ -151,12 +167,21 @@ protected:
 
 private:
 	void InitializePlayerAbilityActorInfo();
+	void BindStoryState(AGPPlayerState* State);
+	void HandleStoryChanged(const FGPCampaignUnlocks& Added);
+	bool IsCameraAllowed(EGPCameraMode Mode) const;
+	void ProcessPendingStoryCamera();
+	TWeakObjectPtr<AGPPlayerState> StoryState;
+	FDelegateHandle StoryChangedHandle;
+	TOptional<EGPCameraMode> PendingStoryCamera;
 	void BindCombatTags(UAbilitySystemComponent* ASC);
 	void HandleFireBlockChanged(FGameplayTag Tag, int32 NewCount);
+	void HandleReloadBlockChanged(FGameplayTag Tag, int32 NewCount);
 	void SetWeaponFiring(bool bShouldFire);
 	TWeakObjectPtr<UAbilitySystemComponent> CombatTagASC;
 	bool bFireHeld = false;
 	bool bWeaponFireBlocked = false;
+	bool bWeaponReloadBlocked = false;
 
 	bool IsLocalFirstPerson() const;
 	TWeakObjectPtr<UAnimInstance> DodgeAnimInstance;
@@ -207,4 +232,3 @@ private:
 	FRotator CamTransTargetCtlRot = FRotator::ZeroRotator;
 
 };
-

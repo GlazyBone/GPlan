@@ -11,9 +11,12 @@ class UInputMappingContext;
 class UInputAction;
 class UUserWidget;
 class UGPHealthBarWidget;
+class UGPAmmoWidget;
 class UGPMatchResultWidget;
 class AGPGameMode;
 class AGPCharacterBase;
+class AGPPlayerCharacter;
+enum class EGPWeaponType : uint8;
 struct FInputActionValue;
 struct FGameplayTag;
 
@@ -59,6 +62,13 @@ protected:
 	UPROPERTY(Transient)
 	TObjectPtr<UGPHealthBarWidget> PlayerHealthBar;
 
+	/** 本地武器与弹药 HUD，旧图可以留空。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "UI")
+	TSubclassOf<UGPAmmoWidget> AmmoWidgetClass;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UGPAmmoWidget> AmmoWidget;
+
 	/** 本地技能栏，内部可放置多个配置不同冷却标签的控件。 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "UI")
 	TSubclassOf<UUserWidget> SkillBarClass;
@@ -102,6 +112,26 @@ protected:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = Input)
 	TObjectPtr<UInputAction> FireAction;
 
+	/** 选择手枪，Digital，默认数字键 1。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input|Weapon")
+	TObjectPtr<UInputAction> SelectPistolAction = nullptr;
+
+	/** 选择步枪，Digital，默认数字键 2。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input|Weapon")
+	TObjectPtr<UInputAction> SelectRifleAction = nullptr;
+
+	/** 选择霰弹枪，Digital，默认数字键 3。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input|Weapon")
+	TObjectPtr<UInputAction> SelectShotgunAction = nullptr;
+
+	/** 滚轮选择武器，Axis1D，正值向后一个槽位轮换，负值向前一个槽位轮换。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input|Weapon")
+	TObjectPtr<UInputAction> CycleWeaponAction = nullptr;
+
+	/** 手动换弹，Digital，默认 R。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input|Weapon")
+	TObjectPtr<UInputAction> ReloadAction = nullptr;
+
 	/** 环射输入，每次按下只请求激活一次。 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = Input)
 	TObjectPtr<UInputAction> RadialBurstAction = nullptr;
@@ -119,7 +149,16 @@ protected:
 	TObjectPtr<UInputAction> RestartAction = nullptr;
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FGPWeaponInputTest;
+#endif
 	void TryActivatePlayerAbility(const FGameplayTag& AbilityTag);
+	AGPPlayerCharacter* GetWeaponInputCharacter() const;
+	void Input_SelectPistol();
+	void Input_SelectRifle();
+	void Input_SelectShotgun();
+	void Input_CycleWeapon(const FInputActionValue& Value);
+	void Input_Reload();
 
 	//---输入回调函数（触发时自动调用）---//
 	void Input_Move(const FInputActionValue& Value);

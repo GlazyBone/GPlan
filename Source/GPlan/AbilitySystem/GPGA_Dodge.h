@@ -22,6 +22,9 @@ public:
 	UGPGA_Dodge(const FObjectInitializer& ObjectInitializer);
 
 protected:
+	virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle,
+		const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags = nullptr,
+		const FGameplayTagContainer* TargetTags = nullptr, FGameplayTagContainer* OptionalRelevantTags = nullptr) const override;
 	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 		const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
 	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
@@ -49,6 +52,10 @@ protected:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Dodge", meta = (ClampMin = "0.01"))
 	float DodgeDuration = 0.5f;
 
+	/** 地面正常结束时按当前移动输入衔接的跑速比例。0 从静止起步，1 直接接回普通跑速。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Dodge", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float DodgeExitSpeedRatio = 0.f;
+
 	/** 仅在无敌窗口内授予 State.Invulnerable */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Dodge")
 	TSubclassOf<UGameplayEffect> InvulnerabilityEffectClass;
@@ -70,6 +77,7 @@ protected:
 	TObjectPtr<UAnimSequence> DashRight;
 
 private:
+	bool HasValidDodgeEffects(FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo) const;
 	UAnimSequence* SelectDodgeAnimation(const FVector& LocalDirection) const;
 	TWeakObjectPtr<UCharacterMovementComponent> DodgeMovement;
 	bool bRestorePhysicsInteraction = false;

@@ -3,6 +3,7 @@
 #include "UI/GPSkillCooldownWidget.h"
 #include "AbilitySystemComponent.h"
 #include "Framework/GPPlayerState.h"
+#include "AbilitySystem/GPGameplayTags.h"
 #include "GameFramework/PlayerController.h"
 #include "TimerManager.h"
 
@@ -11,12 +12,55 @@ void UGPSkillCooldownWidget::NativeConstruct()
 	Super::NativeConstruct();
 
 	BindToPlayerASC();
+	BindStoryState();
 }
 
 void UGPSkillCooldownWidget::NativeDestruct()
 {
+	UnbindStoryState();
 	UnbindFromPlayerASC();
 	Super::NativeDestruct();
+}
+
+void UGPSkillCooldownWidget::BindStoryState()
+{
+	UnbindStoryState();
+	if (CooldownTag != GPGameplayTags::Cooldown_RadialBurst) { return; }
+	APlayerController* PC = GetOwningPlayer();
+	AGPPlayerState* State = PC ? PC->GetPlayerState<AGPPlayerState>() : nullptr;
+	if (!State) { return; }
+	StoryState = State;
+	StoryChangedHandle = State->OnCampaignUnlocksChanged.AddUObject(this, &UGPSkillCooldownWidget::HandleStoryChanged);
+	RefreshStoryVisibility();
+}
+
+void UGPSkillCooldownWidget::UnbindStoryState()
+{
+	if (AGPPlayerState* State = StoryState.Get()) { State->OnCampaignUnlocksChanged.Remove(StoryChangedHandle); }
+	StoryState.Reset();
+	StoryChangedHandle.Reset();
+}
+
+void UGPSkillCooldownWidget::HandleStoryChanged(const FGPCampaignUnlocks& Added)
+{
+	RefreshStoryVisibility();
+}
+
+void UGPSkillCooldownWidget::RefreshStoryVisibility()
+{
+	const AGPPlayerState* State = StoryState.Get();
+	const bool bHide = State && !State->CanUseRadialBurst();
+	if (bHide && !bStoryHidden)
+	{
+		UnlockedVisibility = GetVisibility();
+		bStoryHidden = true;
+		SetVisibility(ESlateVisibility::Collapsed);
+	}
+	else if (!bHide && bStoryHidden)
+	{
+		bStoryHidden = false;
+		SetVisibility(UnlockedVisibility);
+	}
 }
 
 void UGPSkillCooldownWidget::BindToPlayerASC()

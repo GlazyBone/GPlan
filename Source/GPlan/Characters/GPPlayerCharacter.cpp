@@ -1,6 +1,7 @@
 ﻿//Copyright GPlan Project. All Rights Reserved.
 
 #include "GPPlayerCharacter.h"
+#include "Combat/GPWeaponTrace.h"
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
@@ -110,15 +111,21 @@ void AGPPlayerCharacter::PossessedBy(AController* NewController)
 
 void AGPPlayerCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	BindStoryState(nullptr);
+	PendingStoryCamera.Reset();
 	StopWeaponFire();
+	WeaponComponent->ReleaseWeapon();
 	BindCombatTags(nullptr);
 	Super::EndPlay(EndPlayReason);
 }
 
 void AGPPlayerCharacter::UnPossessed()
 {
+	BindStoryState(nullptr);
+	PendingStoryCamera.Reset();
 	// 松开输入会发给新 Pawn，旧 Pawn 必须在失去控制时自行停止武器 Timer。
 	StopWeaponFire();
+	WeaponComponent->CancelReload();
 	BindCombatTags(nullptr);
 	SetIsAiming(false);
 	// PlayerState 的 ASC 会跨 Pawn 保留，不能把这次动作的施法状态带给新 Pawn。
@@ -148,6 +155,7 @@ void AGPPlayerCharacter::InitializePlayerAbilityActorInfo()
 		return;
 	}
 	GPPlayerState->PrepareForPawn(this);
+	BindStoryState(GPPlayerState);
 	InitializeAbilityActorInfo(GPPlayerState, GPPlayerState->GetAbilitySystemComponent(), GPPlayerState->GetAttributeSet());
 	BindCombatTags(GetAbilitySystemComponent());
 	if (HasAuthority())
@@ -175,6 +183,7 @@ void AGPPlayerCharacter::InitializePlayerAbilityActorInfo()
 
 void AGPPlayerCharacter::OnDeathStarted(AActor* DamageInstigator, AActor* DamageCauser)
 {
+	PendingStoryCamera.Reset();
 	Super::OnDeathStarted(DamageInstigator, DamageCauser);
 	if (HasAuthority())
 	{
@@ -184,6 +193,7 @@ void AGPPlayerCharacter::OnDeathStarted(AActor* DamageInstigator, AActor* Damage
 		}
 	}
 	StopWeaponFire();
+	WeaponComponent->ClearWeapons();
 	SetIsAiming(false);
 	if (GetCharacterMovement())
 	{
@@ -201,6 +211,7 @@ void AGPPlayerCharacter::Tick(float DeltaTime)
 	{
 		UpdateCameraTransition();
 	}
+	ProcessPendingStoryCamera();
 
 	//俯视角在瞄准或射击时，角色朝鼠标方向转身
 	if (CurrentCameraMode == EGPCameraMode::TopDown && (bIsAiming || bIsFiring))
@@ -211,29 +222,16 @@ void AGPPlayerCharacter::Tick(float DeltaTime)
 
 void AGPPlayerCharacter::ToggleCameraMode()
 {
-	//相机正在切换时直接返回
-	if (bIsCameraToggling) { return; }
-
-	switch (CurrentCameraMode)
+	if (!IsLocallyControlled() || bIsCameraToggling || IsDead()) { return; }
+	const EGPCameraMode Modes[] = { EGPCameraMode::FirstPerson, EGPCameraMode::ThirdPerson, EGPCameraMode::TopDown };
+	for (int32 Offset = 1; Offset < UE_ARRAY_COUNT(Modes); ++Offset)
 	{
-	case EGPCameraMode::FirstPerson:
-		//第一人称切第三人称
-		SetCameraMode(EGPCameraMode::ThirdPerson);
-		break;
-
-	case EGPCameraMode::ThirdPerson:
-		//第三人称切俯视角
-		SetCameraMode(EGPCameraMode::TopDown);
-		break;
-
-	case EGPCameraMode::TopDown:
-		//俯视角切回第一人称
-		SetCameraMode(EGPCameraMode::FirstPerson);
-		break;
-
-	default:
-		SetCameraMode(EGPCameraMode::FirstPerson);
-		break;
+		const EGPCameraMode Next = Modes[(static_cast<int32>(CurrentCameraMode) + Offset) % UE_ARRAY_COUNT(Modes)];
+		if (IsCameraAllowed(Next))
+		{
+			SetCameraMode(Next);
+			return;
+		}
 	}
 }
 
@@ -254,6 +252,10 @@ void AGPPlayerCharacter::NotifyControllerChanged()
 	else
 	{
 		GetMesh()->UnHideBoneByName(TEXT("head"));
+	}
+	if (IsLocallyControlled() && GetPlayerState<AGPPlayerState>())
+	{
+		BindStoryState(GetPlayerState<AGPPlayerState>());
 	}
 }
 
@@ -287,9 +289,72 @@ void AGPPlayerCharacter::MulticastDodgeAnimation_Implementation(UAnimSequence* S
 	}
 }
 
+bool AGPPlayerCharacter::IsCameraAllowed(EGPCameraMode Mode) const
+{
+	const AGPPlayerState* State = GetPlayerState<AGPPlayerState>();
+	return !State || State->CanUseCamera(Mode);
+}
+
+void AGPPlayerCharacter::BindStoryState(AGPPlayerState* State)
+{
+	if (StoryState.Get() == State) { return; }
+	if (AGPPlayerState* Previous = StoryState.Get())
+	{
+		Previous->OnCampaignUnlocksChanged.Remove(StoryChangedHandle);
+	}
+	StoryState = State;
+	StoryChangedHandle.Reset();
+	if (State)
+	{
+		StoryChangedHandle = State->OnCampaignUnlocksChanged.AddUObject(this, &AGPPlayerCharacter::HandleStoryChanged);
+	}
+}
+
+void AGPPlayerCharacter::HandleStoryChanged(const FGPCampaignUnlocks& Added)
+{
+	if (!IsLocallyControlled() || IsDead()) { return; }
+	if (Added.bTopDown) { PendingStoryCamera = EGPCameraMode::TopDown; }
+	else if (Added.bThirdPerson) { PendingStoryCamera = EGPCameraMode::ThirdPerson; }
+	else if (!IsCameraAllowed(CurrentCameraMode)) { PendingStoryCamera = EGPCameraMode::FirstPerson; }
+	else { return; }
+	ProcessPendingStoryCamera();
+}
+
+void AGPPlayerCharacter::RestoreCheckpointCamera()
+{
+	const AGPPlayerState* State = StoryState.Get();
+	if (!State || !IsLocallyControlled()) { return; }
+	const EGPCameraMode Saved = State->GetSavedCameraMode();
+	const EGPCameraMode Mode = State->CanUseCamera(Saved) ? Saved : EGPCameraMode::FirstPerson;
+	if (CurrentCameraMode == Mode) { return; }
+	SetCameraMode(Mode);
+	// 恢复时立即完成相机设置，避免重放解锁过渡。
+	if (bIsCameraToggling && GetController())
+	{
+		ApplyCameraSettings(CamTransTargetSettings);
+		GetController()->SetControlRotation(CamTransTargetCtlRot);
+		bIsCameraToggling = false;
+	}
+}
+
+void AGPPlayerCharacter::ProcessPendingStoryCamera()
+{
+	if (!PendingStoryCamera.IsSet()) { return; }
+	const AGPGameMode* Mode = GetWorld()->GetAuthGameMode<AGPGameMode>();
+	if (IsDead() || !IsLocallyControlled() || (Mode && Mode->IsMatchEnded()))
+	{
+		PendingStoryCamera.Reset();
+		return;
+	}
+	if (bIsCameraToggling || (CombatTagASC.IsValid() && CombatTagASC->HasMatchingGameplayTag(GPGameplayTags::State_Dodging))) { return; }
+	const EGPCameraMode Target = PendingStoryCamera.GetValue();
+	PendingStoryCamera.Reset();
+	SetCameraMode(Target);
+}
+
 void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 {
-	if (NewMode == CurrentCameraMode) { return; }
+	if (!IsLocallyControlled() || IsDead() || !IsCameraAllowed(NewMode) || NewMode == CurrentCameraMode) { return; }
 	// 闪避开始时已决定本机是否播全身动作，动作中途不跨越第一人称边界。
 	if ((IsLocalFirstPerson() || NewMode == EGPCameraMode::FirstPerson) && CombatTagASC.IsValid()
 		&& CombatTagASC->HasMatchingGameplayTag(GPGameplayTags::State_Dodging)) { return; }
@@ -317,19 +382,17 @@ void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 			break;
 
 		case EGPCameraMode::ThirdPerson:
-			//切第三人称显示头部，把弹簧臂附着到根组件，沿用第一人称的旋转
+		case EGPCameraMode::TopDown:
+			// 俯视解锁和重生都可能直接从第一人称切入，不能依赖先经过第三人称。
 			GetMesh()->UnHideBoneByName(TEXT("head"));
 			CameraBoom->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepWorldTransform);
 			CamTransStartCtlRot = OwningController->GetControlRotation();
 			CamTransTargetCtlRot = CamTransStartCtlRot;
-			break;
-
-		case EGPCameraMode::TopDown:
-			//切俯视角并设置对应的Pitch和Yaw
-			CamTransStartCtlRot = OwningController->GetControlRotation();
-			CamTransTargetCtlRot = CamTransStartCtlRot;
-			CamTransTargetCtlRot.Pitch = -60.0f;
-			CamTransTargetCtlRot.Yaw = 0.0f;
+			if (NewMode == EGPCameraMode::TopDown)
+			{
+				CamTransTargetCtlRot.Pitch = -60.0f;
+				CamTransTargetCtlRot.Yaw = 0.0f;
+			}
 			break;
 
 		default:
@@ -343,6 +406,10 @@ void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 
 	//更新当前模式
 	CurrentCameraMode = NewMode;
+	if (AGPPlayerState* State = GetPlayerState<AGPPlayerState>())
+	{
+		State->RememberCameraMode(NewMode);
+	}
 
 	//更新角色旋转规则和控制器输入模式
 	UpdateCharacterRotationMode();
@@ -367,75 +434,40 @@ void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 }
 
 
+bool AGPPlayerCharacter::GetWeaponAimRay(FVector& OutOrigin, FVector& OutDirection) const
+{
+	const APlayerController* PlayerController = Cast<APlayerController>(GetController());
+	if (!PlayerController) { return false; }
+	if (IsTopDownCameraMode())
+	{
+		return PlayerController->DeprojectMousePositionToWorld(OutOrigin, OutDirection);
+	}
+	FRotator ViewRotation;
+	PlayerController->GetPlayerViewPoint(OutOrigin, ViewRotation);
+	OutDirection = ViewRotation.Vector();
+	return true;
+}
+
 bool AGPPlayerCharacter::GetAimTargetLocation(FVector& OutAimPoint) const
 {
-
-	APlayerController* PlayerController = Cast<APlayerController>(GetController());
-
-	if (!PlayerController) { return false; }
-
-	//配置射线检测参数，开启复杂碰撞检测并忽略自身
-	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(GPPlayerAimTrace), true);
-	QueryParams.AddIgnoredActor(this);
-
-
 	FVector TraceStart;
-	FVector TraceEnd;
+	FVector TraceDirection;
+	if (!GetWeaponAimRay(TraceStart, TraceDirection)) { return false; }
 
-	if (CurrentCameraMode == EGPCameraMode::TopDown)
+	if (IsTopDownCameraMode())
 	{
-		//俯视角：从当前鼠标位置解算世界射线
-		FVector MouseWorldOrigin;
-		FVector MouseWorldDirection;
-
-		//获取鼠标射线的世界起点和方向
-		if (!PlayerController->DeprojectMousePositionToWorld(MouseWorldOrigin, MouseWorldDirection)) { return false; }
-		MouseWorldDirection = MouseWorldDirection.GetSafeNormal();
-
-		//鼠标射线方向向量为零时，无法计算有效交点
-		if (MouseWorldDirection.IsNearlyZero()) { return false; }
-
-		//直接使用当前武器枪口高度作为水平求交平面，无武器时回退到角色中心上方胸口近似高度。
-		float AimPlaneZ = GetActorLocation().Z + 25.0f;
+		// 无武器时沿用角色中心上方的水平瞄准平面。
 		FVector MuzzleLocation;
-		if (WeaponComponent && WeaponComponent->GetCurrentMuzzleLocation(MuzzleLocation))
-		{
-			AimPlaneZ = MuzzleLocation.Z;
-		}
-
-		//鼠标射线接近平行水平面时，无法计算有效交点
-		if (FMath::IsNearlyZero(MouseWorldDirection.Z)) { return false; }
-
-		//计算鼠标射线与枪口水平面的交点距离
-		const float Distance = (AimPlaneZ - MouseWorldOrigin.Z) / MouseWorldDirection.Z;
-
-		// 交点必须位于射线前方
-		if (Distance <= 0.0f) { return false; }
-
-		OutAimPoint = MouseWorldOrigin + MouseWorldDirection * Distance;
-
-		return true;
+		const double AimPlaneZ = WeaponComponent && WeaponComponent->GetCurrentMuzzleLocation(MuzzleLocation)
+			? MuzzleLocation.Z : GetActorLocation().Z + 25.0;
+		return GPWeaponTrace::IntersectAimPlane(TraceStart, TraceDirection.GetSafeNormal(), AimPlaneZ, OutAimPoint);
 	}
 
-	//第一人称/第三人称：从玩家视点沿屏幕中心方向Trace
-	FRotator ViewRotation;
-
-	PlayerController->GetPlayerViewPoint(TraceStart, ViewRotation);
-
-	TraceEnd = TraceStart + ViewRotation.Vector() * 100000.0f;
-
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(GPPlayerAimTrace), true, this);
+	const FVector TraceEnd = TraceStart + TraceDirection * 100000.0;
 	FHitResult HitResult;
-
-	if (GetWorld()->LineTraceSingleByChannel(HitResult, TraceStart, TraceEnd, ECC_Visibility, QueryParams))
-	{
-		OutAimPoint = HitResult.ImpactPoint;
-	}
-	else
-	{
-		//准星没有命中物体时，继续沿屏幕中心方向瞄准远处
-		OutAimPoint = TraceEnd;
-	}
-
+	OutAimPoint = GetWorld()->LineTraceSingleByChannel(HitResult, TraceStart, TraceEnd, ECC_Visibility, QueryParams)
+		? HitResult.ImpactPoint : TraceEnd;
 	return true;
 }
 
@@ -445,16 +477,22 @@ void AGPPlayerCharacter::BindCombatTags(UAbilitySystemComponent* ASC)
 	if (UAbilitySystemComponent* Previous = CombatTagASC.Get())
 	{
 		Previous->RegisterGameplayTagEvent(GPGameplayTags::State_BlockWeaponFire).RemoveAll(this);
+		Previous->RegisterGameplayTagEvent(GPGameplayTags::State_BlockWeaponReload).RemoveAll(this);
 		StopWeaponFire();
 	}
 	CombatTagASC = ASC;
 	bWeaponFireBlocked = false;
+	bWeaponReloadBlocked = false;
 	if (!ASC) { return; }
 
 	// 只关注首个来源授予和最后一个来源移除，不逐个判断技能。
 	ASC->RegisterGameplayTagEvent(GPGameplayTags::State_BlockWeaponFire)
 		.AddUObject(this, &AGPPlayerCharacter::HandleFireBlockChanged);
 	bWeaponFireBlocked = ASC->HasMatchingGameplayTag(GPGameplayTags::State_BlockWeaponFire);
+	ASC->RegisterGameplayTagEvent(GPGameplayTags::State_BlockWeaponReload)
+		.AddUObject(this, &AGPPlayerCharacter::HandleReloadBlockChanged);
+	bWeaponReloadBlocked = ASC->HasMatchingGameplayTag(GPGameplayTags::State_BlockWeaponReload);
+	WeaponComponent->HandleReloadBlockChanged(bWeaponReloadBlocked);
 }
 
 void AGPPlayerCharacter::HandleFireBlockChanged(FGameplayTag Tag, int32 NewCount)
@@ -468,23 +506,81 @@ void AGPPlayerCharacter::HandleFireBlockChanged(FGameplayTag Tag, int32 NewCount
 		return;
 	}
 
-	if (!bFireHeld || IsDead() || !GetController() || GetController()->GetPawn() != this) { return; }
-	const AGPGameMode* GameMode = GetWorld()->GetAuthGameMode<AGPGameMode>();
-	if (GameMode && GameMode->IsMatchEnded()) { return; }
-	SetWeaponFiring(true);
+	// GAS 可能先移除禁射再移除禁换弹。等本次标签更新结束再判断续射。
+	if (bWeaponReloadBlocked && WeaponComponent->GetReloadState() == EGPReloadState::Waiting)
+	{
+		GetWorld()->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
+		{
+			RefreshWeaponActions();
+		}));
+		return;
+	}
+	RefreshWeaponActions();
+}
+
+void AGPPlayerCharacter::HandleReloadBlockChanged(FGameplayTag Tag, int32 NewCount)
+{
+	UAbilitySystemComponent* ASC = CombatTagASC.Get();
+	if (!ASC || ASC->GetAvatarActor() != this) { return; }
+	bWeaponReloadBlocked = NewCount > 0;
+	WeaponComponent->HandleReloadBlockChanged(bWeaponReloadBlocked);
+	RefreshWeaponActions();
+}
+
+bool AGPPlayerCharacter::CanUseWeapon() const
+{
+	if (IsDead() || !GetController() || GetController()->GetPawn() != this) { return false; }
+	const AGPGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<AGPGameMode>() : nullptr;
+	return !Mode || !Mode->IsMatchEnded();
+}
+
+void AGPPlayerCharacter::RefreshWeaponActions()
+{
+	if (!CanUseWeapon()) { return; }
+	WeaponComponent->ResumePendingReload();
+	if (bFireHeld && !bWeaponFireBlocked && WeaponComponent->CanFireCurrent())
+	{
+		SetWeaponFiring(true);
+	}
+}
+
+void AGPPlayerCharacter::HandleReloadStarted()
+{
+	// 保留开火意图，装填完成或技能解除后可恢复。
+	SetWeaponFiring(false);
 }
 
 void AGPPlayerCharacter::StartWeaponFire()
 {
-	if (IsDead()) { return; }
+	if (!CanUseWeapon()) { return; }
 	bFireHeld = true;
-	if (!bWeaponFireBlocked) { SetWeaponFiring(true); }
+	RefreshWeaponActions();
 }
 
 void AGPPlayerCharacter::StopWeaponFire()
 {
 	bFireHeld = false;
 	SetWeaponFiring(false);
+}
+
+bool AGPPlayerCharacter::SelectWeapon(EGPWeaponType Type)
+{
+	if (bWeaponFireBlocked || !CanUseWeapon()) { return false; }
+	return WeaponComponent->TryEquipWeapon(Type);
+}
+
+bool AGPPlayerCharacter::CycleWeapon(bool bForward)
+{
+	EGPWeaponType Target;
+	return WeaponComponent->FindCycleTarget(bForward, Target) && SelectWeapon(Target);
+}
+
+void AGPPlayerCharacter::HandleWeaponEquipped()
+{
+	// 旧枪的 Timer 已由组件停止。清除按住意图，保留瞄准，等待再次按下。
+	bFireHeld = false;
+	bIsFiring = false;
+	UpdateCharacterRotationMode();
 }
 
 void AGPPlayerCharacter::SetWeaponFiring(bool bShouldFire)

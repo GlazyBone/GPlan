@@ -2,6 +2,7 @@
 
 
 #include "Combat/GPProjectile.h"
+#include "Combat/GPDamage.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "GameFramework/ProjectileMovementComponent.h"
@@ -11,6 +12,11 @@
 #include "GameplayEffect.h"
 #include "AbilitySystem/GPGameplayTags.h"
 #include "GPlan.h"
+#include "Characters/GPEnemyCharacter.h"
+#include "Framework/GPGameMode.h"
+#include "Framework/GPCampaignDirector.h"
+#include "Engine/World.h"
+#include "Kismet/GameplayStatics.h"
 
 AGPProjectile::AGPProjectile()
 {
@@ -37,12 +43,53 @@ void AGPProjectile::InitProjectile(float InDamage)
 	Damage = FMath::Max(0.0f, InDamage);
 }
 
+AGPProjectile* AGPProjectile::SpawnProjectile(UWorld* World, TSubclassOf<AGPProjectile> ProjectileClass,
+	FVector Location, FVector Direction, float InDamage, AActor* Owner, APawn* Instigator)
+{
+	if (!World || !ProjectileClass || Direction.IsNearlyZero() || Direction.ContainsNaN()
+		|| Location.ContainsNaN() || !FMath::IsFinite(InDamage) || InDamage < 0.0f)
+	{
+		return nullptr;
+	}
+	const FTransform Transform(Direction.Rotation(), Location);
+	AGPProjectile* Projectile = World->SpawnActorDeferred<AGPProjectile>(
+		ProjectileClass, Transform, Owner, Instigator, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+	if (!Projectile) { return nullptr; }
+	Projectile->InitProjectile(InDamage);
+	UGameplayStatics::FinishSpawningActor(Projectile, Transform);
+	return IsValid(Projectile) ? Projectile : nullptr;
+}
+
+bool AGPProjectile::BelongsToCampaign(const AGPCampaignDirector& Campaign) const
+{
+	return CampaignOwner.Get() == &Campaign;
+}
+
 void AGPProjectile::BeginPlay()
 {
 	Super::BeginPlay();
+	if (HasAuthority())
+	{
+		if (AGPGameMode* Mode = GetWorld()->GetAuthGameMode<AGPGameMode>())
+		{
+			CampaignOwner = Mode->GetEnemyProjectileCampaign(GetInstigator());
+		}
+	}
 	BulletCollision->IgnoreActorWhenMoving(GetOwner(), true);
 	BulletCollision->IgnoreActorWhenMoving(GetInstigator(), true);
 	BulletCollision->OnComponentHit.AddDynamic(this, &AGPProjectile::OnHit);
+
+	// 敌人回收后，在途弹丸仍使用发射时的伤害上下文。
+	if (HasAuthority() && DamageEffectClass)
+	{
+		if (AGPEnemyCharacter* Enemy = Cast<AGPEnemyCharacter>(GetInstigator()))
+		{
+			if (UAbilitySystemComponent* Source = Enemy->GetAbilitySystemComponent())
+			{
+				CachedEnemySourceSpec = GPDamage::MakeSpec(*Source, Enemy, *this, DamageEffectClass, Damage);
+			}
+		}
+	}
 }
 
 void AGPProjectile::OnHit(UPrimitiveComponent*, AActor* OtherActor, UPrimitiveComponent*, FVector, const FHitResult& Hit)
@@ -57,29 +104,14 @@ void AGPProjectile::OnHit(UPrimitiveComponent*, AActor* OtherActor, UPrimitiveCo
 	{
 		SourceASC = SourceInterface->GetAbilitySystemComponent();
 	}
-	UAbilitySystemComponent* TargetASC = nullptr;
-	if (const IAbilitySystemInterface* TargetInterface = Cast<IAbilitySystemInterface>(OtherActor))
-	{
-		TargetASC = TargetInterface->GetAbilitySystemComponent();
-	}
+	UAbilitySystemComponent* TargetASC = GPDamage::FindTargetASC(OtherActor, GetInstigator(), SourceASC);
 	if (!TargetASC)
 	{
-		// 普通场景碰撞不属于 GAS 伤害目标，无需输出配置警告。
 		Destroy();
 		return;
 	}
 
-	// 当前没有独立阵营系统。同一 ASC 或同一非空 Controller 视为友方。
-	const AController* SourceController = GetInstigatorController();
-	const APawn* TargetPawn = Cast<APawn>(OtherActor);
-	const bool bSameController = SourceController && TargetPawn && SourceController == TargetPawn->GetController();
-	if (SourceASC == TargetASC || bSameController)
-	{
-		Destroy();
-		return;
-	}
-
-	if (!SourceASC)
+	if (!SourceASC && !CachedEnemySourceSpec.IsValid())
 	{
 		UE_LOG(LogGP, Warning, TEXT("[%s] 无法应用 GAS 伤害到 %s，发射者 %s 没有 Source ASC"),
 			*GetNameSafe(this), *GetNameSafe(OtherActor), *GetNameSafe(GetInstigator()));
@@ -99,12 +131,17 @@ void AGPProjectile::OnHit(UPrimitiveComponent*, AActor* OtherActor, UPrimitiveCo
 		return;
 	}
 
-	FGameplayEffectContextHandle Context = SourceASC->MakeEffectContext();
-	// ASC 默认上下文可能以 PlayerState 为 Instigator。明确记录实际攻击 Pawn 与本弹丸。
-	Context.AddInstigator(GetInstigator(), this);
-	Context.AddSourceObject(this);
-	Context.AddHitResult(Hit, true);
-	const FGameplayEffectSpecHandle Spec = SourceASC->MakeOutgoingSpec(DamageEffectClass, 1.0f, Context);
+	FGameplayEffectSpecHandle Spec;
+	if (SourceASC)
+	{
+		Spec = GPDamage::MakeSpec(*SourceASC, GetInstigator(), *this, DamageEffectClass, Damage, &Hit);
+	}
+	else
+	{
+		Spec = CachedEnemySourceSpec;
+		Spec.Data->GetContext().AddHitResult(Hit, true);
+		Spec.Data->SetSetByCallerMagnitude(GPGameplayTags::Data_Damage, Damage);
+	}
 	if (!Spec.IsValid())
 	{
 		UE_LOG(LogGP, Warning, TEXT("[%s] 无法为目标 %s 创建伤害 Spec，GE=%s"),
@@ -113,8 +150,15 @@ void AGPProjectile::OnHit(UPrimitiveComponent*, AActor* OtherActor, UPrimitiveCo
 		return;
 	}
 
-	Spec.Data->SetSetByCallerMagnitude(GPGameplayTags::Data_Damage, Damage);
-	SourceASC->ApplyGameplayEffectSpecToTarget(*Spec.Data.Get(), TargetASC);
+	const FGameplayEffectContextHandle Context = Spec.Data->GetContext();
+	if (SourceASC)
+	{
+		SourceASC->ApplyGameplayEffectSpecToTarget(*Spec.Data.Get(), TargetASC);
+	}
+	else
+	{
+		TargetASC->ApplyGameplayEffectSpecToSelf(*Spec.Data.Get());
+	}
 	UE_LOG(LogGP, Display, TEXT("[%s] GAS 命中 %s，伤害 %.1f，Instigator=%s EffectCauser=%s"),
 		*GetNameSafe(this), *GetNameSafe(OtherActor), Damage, *GetNameSafe(Context.GetOriginalInstigator()),
 		*GetNameSafe(Context.GetEffectCauser()));

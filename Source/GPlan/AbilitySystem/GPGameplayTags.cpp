@@ -16,5 +16,6 @@ namespace GPGameplayTags
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(State_Invulnerable, "State.Invulnerable", "无敌状态（免疫伤害）")
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(State_Dodging, "State.Dodging", "正在闪避")
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(State_BlockWeaponFire, "State.BlockWeaponFire", "暂时禁止普通武器射击")
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(State_BlockWeaponReload, "State.BlockWeaponReload", "暂时禁止换弹")
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(State_RadialBursting, "State.RadialBursting", "正在释放环形弹幕")
 }

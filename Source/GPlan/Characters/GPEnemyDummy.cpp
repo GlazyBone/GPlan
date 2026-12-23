@@ -2,6 +2,7 @@
 
 
 #include "Characters/GPEnemyDummy.h"
+#include "Combat/GPWeaponTrace.h"
 #include "GPlan.h"
 #include "Combat/GPHealthComponent.h"
 #include "Framework/GPGameMode.h"
@@ -41,6 +42,7 @@ void AGPEnemyDummy::BeginPlay()
 	// 靶子保留角色和弹丸的扫掠阻挡，不参与刚体推挤，也不能当作台阶。
 	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
 	GetCapsuleComponent()->CanCharacterStepUpOn = ECB_No;
+	GPWeaponTrace::ConfigureTarget(*this);
 	InitializeAbilityActorInfo(this, AbilitySystemComponent, AttributeSet);
 	HealthBarWidgetComponent->SetVisibility(!IsDead() && !GetCharacterMovement()->IsFalling());
 	HealthBarWidgetComponent->SetRelativeLocation(HealthBarOffset);
