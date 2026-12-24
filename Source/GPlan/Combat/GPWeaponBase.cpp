@@ -33,6 +33,8 @@ void AGPWeaponBase::BeginPlay()
 {
 	Super::BeginPlay();
 
+	// 只在武器实例开始使用时初始化一次。每次开火重新用同一个种子会让弹孔反复落在原位。
+	SpreadRandom.GenerateNewSeed();
 }
 
 void AGPWeaponBase::EndPlay(const EEndPlayReason::Type EndPlayReason)

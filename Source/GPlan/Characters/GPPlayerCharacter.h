@@ -62,6 +62,9 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Camera")
 	FORCEINLINE bool IsTopDownCameraMode() const { return CurrentCameraMode == EGPCameraMode::TopDown; }
 
+	/** 镜头过渡期间由角色负责控制器旋转。 */
+	bool IsCameraTransitioning() const { return bIsCameraToggling; }
+
 	/** 获取当前瞄准状态，供动画蓝图读取 */
 	UFUNCTION(BlueprintPure, Category = "Combat")
 	FORCEINLINE bool IsAiming() const { return bIsAiming; }
@@ -207,6 +210,9 @@ private:
 
 	//更新当前的相机过渡
 	void UpdateCameraTransition();
+
+	/** 从角色的生命周期入口清除当前控制器中的本地反馈。 */
+	void ClearWeaponPresentation();
 
 	//------状态标记------
 	//相机是否正在切换

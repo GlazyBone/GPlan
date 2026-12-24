@@ -7,11 +7,14 @@
 #include "EnhancedInputSubsystems.h"
 #include "InputActionValue.h"
 #include "GameFramework/Character.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Engine/LocalPlayer.h"
 #include "Characters/GPPlayerCharacter.h"
+#include "Combat/GPWeaponBase.h"
 #include "Combat/GPWeaponTypes.h"
 #include "Combat/GPWeaponComponent.h"
 #include "UI/GPAmmoWidget.h"
+#include "UI/GPCombatHUD.h"
 #include "Characters/GPCharacterBase.h"
 #include "UI/GPHealthBarWidget.h"
 #include "UI/GPMatchResultWidget.h"
@@ -101,6 +104,7 @@ void AGPPlayerController::RebuildSkillBar()
 
 void AGPPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	ClearWeaponPresentation();
 	GetOnNewPawnNotifier().RemoveAll(this);
 	if (BoundGameMode.IsValid())
 	{
@@ -134,6 +138,8 @@ void AGPPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void AGPPlayerController::HandlePawnChanged(APawn* InPawn)
 {
+	// 重生与换 Pawn 共用这里，旧 Pawn 的角度、发序和落点提示不能进入新 Pawn。
+	ClearWeaponPresentation();
 	UpdatePlayerHealthBar(Cast<AGPCharacterBase>(InPawn));
 	if (AmmoWidget)
 	{
@@ -331,6 +337,104 @@ void AGPPlayerController::Input_Move(const FInputActionValue& Value)
 	}
 }
 
+/** 确认旋转属于本地当前 Pawn。过渡期间由角色写控制器角度，俯视也不应用镜头后坐力。 */
+bool AGPPlayerController::CanApplyWeaponRecoil(const AGPPlayerCharacter& PlayerCharacter) const
+{
+	return IsLocalController() && GetPawn() == &PlayerCharacter && !bMatchEnded && !PlayerCharacter.IsDead()
+		&& !PlayerCharacter.IsTopDownCameraMode() && !PlayerCharacter.IsCameraTransitioning();
+}
+
+/** 即时命中先完成全部射线和 Spec，再调用此入口。此时只入队，
+ * 同一发既不会被新角度改变方向，也能在扣弹委托引起切枪或结算时正常清除。 */
+void AGPPlayerController::QueueWeaponRecoil(const AGPPlayerCharacter& PlayerCharacter, const FGPWeaponRecoilSettings& Settings)
+{
+	if (!CanApplyWeaponRecoil(PlayerCharacter)) { return; }
+	WeaponRecoil.AddShot(Settings, PlayerCharacter.IsAiming(), GetWorld()->GetTimeSeconds());
+}
+
+/** FireHitscan 确认整发后同步调用。俯视也接收反馈，HUD 只复制需要跨帧保留的坐标和类型。 */
+void AGPPlayerController::ShowShotImpacts(const AGPPlayerCharacter& PlayerCharacter,
+	TConstArrayView<FGPShotImpact> Impacts, uint32 StaticSurfaceMask)
+{
+	if (AGPCombatHUD* HUD = GetHUD<AGPCombatHUD>(); HUD && GetCombatHUDCharacter() == &PlayerCharacter)
+	{
+		HUD->ShowShotImpacts(Impacts, StaticSurfaceMask);
+	}
+}
+
+/** 角色在切枪、切镜、死亡和退出时调用。旧 Pawn 的退出不能清掉新 Pawn 的提示。 */
+void AGPPlayerController::ClearWeaponPresentation(const AGPPlayerCharacter& PlayerCharacter)
+{
+	if (GetPawn() == &PlayerCharacter) { ClearWeaponPresentation(); }
+}
+
+/** 控制器在换 Pawn、结算或退出时也调用。同步清理可覆盖同一帧清完又恢复显示的情况。 */
+void AGPPlayerController::ClearWeaponPresentation()
+{
+	WeaponRecoil.Reset();
+	if (AGPCombatHUD* HUD = GetHUD<AGPCombatHUD>()) { HUD->ClearShotImpacts(); }
+}
+
+/** 引擎每帧在输入处理后调用。先让原流程应用鼠标、相机管理器和 Pawn 旋转，
+ * 再在同一控制器更新中施加后坐力。两者分开量取，可排除上抬和自动回正对压枪的干扰。 */
+void AGPPlayerController::UpdateRotation(float DeltaTime)
+{
+	const FRotator BeforeLook = GetControlRotation();
+	const FRotator LookInput = RotationInput;
+	Super::UpdateRotation(DeltaTime);
+	if (!WeaponRecoil.HasMotion()) { return; }
+
+	AGPPlayerCharacter* PlayerCharacter = Cast<AGPPlayerCharacter>(GetPawn());
+	if (!PlayerCharacter || !CanApplyWeaponRecoil(*PlayerCharacter))
+	{
+		WeaponRecoil.Reset();
+		return;
+	}
+	if (!PlayerCameraManager || DeltaTime <= 0.0f) { return; }
+
+	FRotator View = GetControlRotation();
+	// RotationInput 已含输入灵敏度，单位是度。实际角差受原视角限制，
+	// 只认与本帧鼠标同方向且不超过鼠标输入的部分，避免把相机修正当作玩家压枪。
+	const auto GetLookDegrees = [](double Before, double After, double Input)
+	{
+		return FMath::Clamp(FMath::FindDeltaAngleDegrees(Before, After),
+			FMath::Min(0.0, Input), FMath::Max(0.0, Input));
+	};
+	WeaponRecoil.CompensateLook(FVector2D(
+		GetLookDegrees(BeforeLook.Pitch, View.Pitch, LookInput.Pitch),
+		GetLookDegrees(BeforeLook.Yaw, View.Yaw, LookInput.Yaw)));
+
+	const FRotator AfterLook = View;
+	const auto AddLimitedDegrees = [this, &View](const FVector2D& Degrees)
+	{
+		// 角度已经是控制器坐标中的度，直接走相机管理器的轴限制，不再乘鼠标灵敏度。
+		if (Degrees.X != 0.0)
+		{
+			View.Pitch += Degrees.X;
+			PlayerCameraManager->LimitViewPitch(View, PlayerCameraManager->ViewPitchMin, PlayerCameraManager->ViewPitchMax);
+		}
+		if (Degrees.Y != 0.0)
+		{
+			View.Yaw += Degrees.Y;
+			PlayerCameraManager->LimitViewYaw(View, PlayerCameraManager->ViewYawMin, PlayerCameraManager->ViewYawMax);
+		}
+	};
+
+	const double Now = GetWorld()->GetTimeSeconds();
+	AddLimitedDegrees(WeaponRecoil.AdvanceKick(Now));
+	// 用实际角差入账。此处也处理 359° 到 0° 等跨界情况，以免回正反向绕一圈。
+	WeaponRecoil.RecordAppliedKick(FVector2D(FMath::FindDeltaAngleDegrees(AfterLook.Pitch, View.Pitch),
+		FMath::FindDeltaAngleDegrees(AfterLook.Yaw, View.Yaw)));
+	AddLimitedDegrees(WeaponRecoil.AdvanceRecovery(Now, DeltaTime));
+
+	if (!View.Equals(AfterLook, 0.0))
+	{
+		SetControlRotation(View);
+		// Super 已用鼠标后的角度更新过 Pawn；仅在反馈改变角度时用最终方向同步原有角色旋转规则。
+		PlayerCharacter->FaceRotation(View, DeltaTime);
+	}
+}
+
 void AGPPlayerController::Input_Look(const FInputActionValue& Value)
 {
 	if (bMatchEnded) { return; }
@@ -409,6 +513,27 @@ void AGPPlayerController::Input_ToggleCamera()
 	}
 }
 
+/** Canvas 绘制、俯视光标与整发反馈共用这一个显示入口。换 Pawn 后只读取新 Pawn。 */
+const AGPPlayerCharacter* AGPPlayerController::GetCombatHUDCharacter() const
+{
+	if (!IsLocalController() || bMatchEnded) { return nullptr; }
+	const AGPPlayerCharacter* PlayerCharacter = Cast<AGPPlayerCharacter>(GetPawn());
+	return IsValid(PlayerCharacter) && !PlayerCharacter->IsDead() && !PlayerCharacter->IsCameraTransitioning()
+		&& IsValid(PlayerCharacter->GetWeaponComponent()->GetCurrentWeapon()) ? PlayerCharacter : nullptr;
+}
+
+/** 视口查询指针时，只替换战斗 HUD 下稳定俯视的可见鼠标形状。输入模式仍由原入口控制。 */
+EMouseCursor::Type AGPPlayerController::GetMouseCursor() const
+{
+	const EMouseCursor::Type Cursor = Super::GetMouseCursor();
+	if (Cursor != EMouseCursor::None && GetHUD<AGPCombatHUD>())
+	{
+		const AGPPlayerCharacter* PlayerCharacter = GetCombatHUDCharacter();
+		if (PlayerCharacter && PlayerCharacter->IsTopDownCameraMode()) { return EMouseCursor::Crosshairs; }
+	}
+	return Cursor;
+}
+
 void AGPPlayerController::SetTopDownCursorMode(bool bEnable)
 {
 	if (bMatchEnded) { return; }
@@ -441,6 +566,7 @@ void AGPPlayerController::ShowMatchResult(bool bWon, int32 FinalKills)
 {
 	if (!IsLocalController() || bMatchEnded) { return; }
 	bMatchEnded = true;
+	ClearWeaponPresentation();
 	if (AmmoWidget) { AmmoWidget->SetTargetWeapons(nullptr); }
 	if (SkillBar) { SkillBar->SetVisibility(ESlateVisibility::Collapsed); }
 	if (AGPPlayerCharacter* PlayerCharacter = Cast<AGPPlayerCharacter>(GetPawn()))

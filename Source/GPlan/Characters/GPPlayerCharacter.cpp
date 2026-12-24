@@ -111,6 +111,7 @@ void AGPPlayerCharacter::PossessedBy(AController* NewController)
 
 void AGPPlayerCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	ClearWeaponPresentation();
 	BindStoryState(nullptr);
 	PendingStoryCamera.Reset();
 	StopWeaponFire();
@@ -185,6 +186,7 @@ void AGPPlayerCharacter::OnDeathStarted(AActor* DamageInstigator, AActor* Damage
 {
 	PendingStoryCamera.Reset();
 	Super::OnDeathStarted(DamageInstigator, DamageCauser);
+	ClearWeaponPresentation();
 	if (HasAuthority())
 	{
 		if (AGPGameMode* GameMode = GetWorld() ? GetWorld()->GetAuthGameMode<AGPGameMode>() : nullptr)
@@ -358,6 +360,9 @@ void AGPPlayerCharacter::SetCameraMode(EGPCameraMode NewMode)
 	// 闪避开始时已决定本机是否播全身动作，动作中途不跨越第一人称边界。
 	if ((IsLocalFirstPerson() || NewMode == EGPCameraMode::FirstPerson) && CombatTagASC.IsValid()
 		&& CombatTagASC->HasMatchingGameplayTag(GPGameplayTags::State_Dodging)) { return; }
+
+	// 一旦确认切镜，清掉旧反馈。即使零时长切换，同一帧也不能把旧回正叠到新视角。
+	ClearWeaponPresentation();
 
 	//获取当前控制器
 	AController* OwningController = GetController();
@@ -577,10 +582,20 @@ bool AGPPlayerCharacter::CycleWeapon(bool bForward)
 
 void AGPPlayerCharacter::HandleWeaponEquipped()
 {
-	// 旧枪的 Timer 已由组件停止。清除按住意图，保留瞄准，等待再次按下。
+	// 旧枪的 Timer 已由组件停止。清除旧枪反馈与按住意图，保留瞄准，等待再次按下。
+	ClearWeaponPresentation();
 	bFireHeld = false;
 	bIsFiring = false;
 	UpdateCharacterRotationMode();
+}
+
+/** 角色的武器和视角生命周期在这里通知当前控制器，清掉本地后坐力和射击提示。 */
+void AGPPlayerCharacter::ClearWeaponPresentation()
+{
+	if (AGPPlayerController* PlayerController = Cast<AGPPlayerController>(GetController()))
+	{
+		PlayerController->ClearWeaponPresentation(*this);
+	}
 }
 
 void AGPPlayerCharacter::SetWeaponFiring(bool bShouldFire)

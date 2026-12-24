@@ -4,6 +4,7 @@
 #include "Combat/GPWeaponComponent.h"
 #include "Combat/GPWeaponBase.h"
 #include "Combat/GPDamage.h"
+#include "Combat/GPShotImpact.h"
 #include "Combat/GPWeaponTrace.h"
 #include "AbilitySystemComponent.h"
 #include "Characters/GPEnemyCharacter.h"
@@ -15,6 +16,7 @@
 #include "Characters/GPCharacterBase.h"
 #include "Characters/GPPlayerCharacter.h"
 #include "Framework/GPGameMode.h"
+#include "Framework/GPPlayerController.h"
 #include "Framework/GPPlayerState.h"
 #include "TimerManager.h"
 
@@ -257,56 +259,124 @@ bool UGPWeaponComponent::FirePlayerShot(AGPWeaponBase* Weapon)
 
 bool UGPWeaponComponent::FireHitscan(AGPPlayerCharacter& Player, AGPWeaponBase& Weapon)
 {
+	// 先验证整发共同配置。散布参数无效或超界时收敛到文档允许范围，避免非法方向进入物理查询。
 	const float BodyDamage = Weapon.GetBaseDamage();
-	const float HeadDamage = BodyDamage * Weapon.HeadshotMultiplier;
 	UAbilitySystemComponent* Source = Player.GetAbilitySystemComponent();
 	FVector Muzzle;
 	if (!Source || !Weapon.HitscanDamageEffectClass || !Weapon.TryGetMuzzleLocation(Muzzle)
 		|| !FMath::IsFinite(BodyDamage) || BodyDamage < 0.0f
-		|| !FMath::IsFinite(HeadDamage) || Weapon.HeadshotMultiplier < 1.0f)
+		|| !FMath::IsFinite(Weapon.HeadshotMultiplier) || Weapon.HeadshotMultiplier < 1.0f)
 	{
 		return false;
 	}
 
+	const int32 PelletCount = FMath::Clamp(Weapon.PelletsPerShot, 1, 32);
+	const float SpreadRadians = FMath::IsFinite(Weapon.SpreadHalfAngleDegrees)
+		? FMath::DegreesToRadians(FMath::Clamp(Weapon.SpreadHalfAngleDegrees, 0.0f, 45.0f)) : 0.0f;
+	const bool bTopDown = Player.IsTopDownCameraMode();
+	// 视点只取一次中心方向；共享枪管短段保证枪口穿入目标时整发在同一部位终止。
 	FVector ViewOrigin, ViewDirection;
-	FGPWeaponTraceResult Trace;
-	if (!Player.GetWeaponAimRay(ViewOrigin, ViewDirection) || !GPWeaponTrace::TraceShot(Player, Weapon, Muzzle,
-		Weapon.HitscanRange, ViewOrigin, ViewDirection, Player.IsTopDownCameraMode(), bDebugHitscan, Trace))
+	FGPWeaponShotContext Shot;
+	if (!Player.GetWeaponAimRay(ViewOrigin, ViewDirection) || !GPWeaponTrace::PrepareShot(Player, Weapon, Muzzle,
+		Weapon.HitscanRange, ViewOrigin, ViewDirection, bTopDown, Shot, bDebugHitscan))
 	{
 		return false;
 	}
 
-	AActor* HitActor = Trace.Hit.GetActor();
-	TWeakObjectPtr<UAbilitySystemComponent> Target;
-	FGameplayEffectSpecHandle Spec;
-	float Damage = 0.0f;
-	if (!Trace.bBarrelBlocked && (Cast<AGPEnemyCharacter>(HitActor) || Cast<AGPEnemyDummy>(HitActor)))
+	// 同一敌人可能同时被命中头部和身体。首次命中只用于描述 GE 来源，伤害按实际颗数分别计算。
+	// 按目标首次出现的顺序保存，等全部弹片查完再投递，避免第一颗的击杀回调改变后续碰撞结果。
+	struct FTargetPelletDamage
 	{
-		Target = GPDamage::FindTargetASC(HitActor, &Player, Source);
-		if (Target.IsValid())
+		TWeakObjectPtr<UAbilitySystemComponent> ASC;
+		FHitResult FirstHit;
+		int32 BodyPellets = 0;
+		int32 HeadPellets = 0;
+		FGameplayEffectSpecHandle Spec;
+		float GetDamage(float InBodyDamage, float InHeadMultiplier) const
 		{
-			Damage = Trace.Hit.BoneName == GPWeaponTrace::HeadBone && Cast<USkeletalMeshComponent>(Trace.Hit.GetComponent())
-				? HeadDamage : BodyDamage;
-			if (Damage > 0.0f)
+			return InBodyDamage * (BodyPellets + HeadPellets * InHeadMultiplier);
+		}
+	};
+	TArray<FTargetPelletDamage, TInlineAllocator<1>> Targets;
+	TArray<FGPShotImpact, TInlineAllocator<32>> Impacts;
+	uint32 StaticSurfaceMask = 0;
+	for (int32 Index = 0; Index < PelletCount; ++Index)
+	{
+		FGPWeaponTraceResult Trace;
+		const FVector Direction = Shot.BarrelHit.bBlockingHit ? Shot.CenterDirection
+			: GPWeaponTrace::MakeSpreadDirection(Shot.CenterDirection, SpreadRadians, bTopDown, Weapon.SpreadRandom);
+		GPWeaponTrace::TracePellet(Player, Weapon, Shot, Direction, Weapon.HitscanRange, Trace);
+		AActor* HitActor = Trace.Hit.GetActor();
+		const bool bEnemy = Cast<AGPEnemyCharacter>(HitActor) || Cast<AGPEnemyDummy>(HitActor);
+		UAbilitySystemComponent* TargetASC = !Trace.bBarrelBlocked && bEnemy
+			? GPDamage::FindTargetASC(HitActor, &Player, Source) : nullptr;
+		const bool bHeadshot = TargetASC && Trace.Hit.BoneName == GPWeaponTrace::HeadBone
+			&& Cast<USkeletalMeshComponent>(Trace.Hit.GetComponent());
+
+		// 只复制最终阻挡点，不使用相机选点或射程终点。共享短段的完全重合落点只记一次，
+		// 本条件不影响下面每颗弹片的计伤。用同索引位记录贴花资格，HUD 无需保留命中组件。
+		if (Trace.Hit.bBlockingHit && (!Shot.BarrelHit.bBlockingHit || Index == 0))
+		{
+			const EGPShotImpactType Type = TargetASC
+				? (bHeadshot ? EGPShotImpactType::EnemyHead : EGPShotImpactType::EnemyBody)
+				: EGPShotImpactType::Surface;
+			const int32 ImpactIndex = Impacts.Add({ Trace.Hit.ImpactPoint, Trace.Hit.ImpactNormal, Type });
+			const UPrimitiveComponent* Surface = Trace.Hit.GetComponent();
+			if (!bEnemy && Surface && Surface->Mobility == EComponentMobility::Static && Surface->bReceivesDecals)
 			{
-				Spec = GPDamage::MakeSpec(*Source, &Player, Weapon, Weapon.HitscanDamageEffectClass, Damage, &Trace.Hit);
-				if (!Spec.IsValid()) { return false; }
+				StaticSurfaceMask |= uint32(1) << ImpactIndex;
 			}
 		}
-	}
+		if (TargetASC)
+		{
+			FTargetPelletDamage* Entry = Targets.FindByPredicate([TargetASC](const FTargetPelletDamage& Item)
+				{ return Item.ASC.Get() == TargetASC; });
+			if (!Entry)
+			{
+				Entry = &Targets.AddDefaulted_GetRef();
+				Entry->ASC = TargetASC;
+				Entry->FirstHit = Trace.Hit;
+			}
+			if (bHeadshot) { ++Entry->HeadPellets; }
+			else { ++Entry->BodyPellets; }
+		}
 #if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
-	if (bDebugHitscan)
-	{
-		UE_LOG(LogGP, Display, TEXT("[%s] 即时命中 %s Bone=%s Damage=%.1f BarrelBlocked=%d"),
-			*GetNameSafe(&Weapon), *GetNameSafe(HitActor), *Trace.Hit.BoneName.ToString(), Damage, Trace.bBarrelBlocked);
-	}
+		if (bDebugHitscan)
+		{
+			const float PelletDamage = TargetASC ? BodyDamage * (bHeadshot ? Weapon.HeadshotMultiplier : 1.0f) : 0.0f;
+			UE_LOG(LogGP, Display, TEXT("[%s] 即时命中 Pellet=%d/%d %s Bone=%s Damage=%.1f BarrelBlocked=%d"),
+				*GetNameSafe(&Weapon), Index + 1, PelletCount, *GetNameSafe(HitActor),
+				*Trace.Hit.BoneName.ToString(), PelletDamage, Trace.bBarrelBlocked);
+		}
 #endif
-
-	// 扣弹广播可切枪，Spec 已保存原射手、武器和命中。清区快照从扣弹后的槽位读取。
-	RecordPlayerShot(Weapon, Weapon.GetWeaponType(), Weapon.GetClass(), true);
-	if (Spec.IsValid() && Target.IsValid() && IsValid(Source))
+	}
+	// 查询全部结束后才准备效果；上下文保留目标第一次实际命中的部位。
+	for (FTargetPelletDamage& Entry : Targets)
 	{
-		Source->ApplyGameplayEffectSpecToTarget(*Spec.Data, Target.Get());
+		const float Damage = Entry.GetDamage(BodyDamage, Weapon.HeadshotMultiplier);
+		// 即使配置值本身有限，乘上弹片数和爆头倍率后也可能溢出。此时整发取消，不能向 GAS 传入无穷大。
+		if (!FMath::IsFinite(Damage)) { return false; }
+		if (Damage <= 0.0f) { continue; }
+		Entry.Spec = GPDamage::MakeSpec(*Source, &Player, Weapon, Weapon.HitscanDamageEffectClass, Damage, &Entry.FirstHit);
+		if (!Entry.Spec.IsValid()) { return false; }
+	}
+
+	// 本发全部方向和 Spec 已确定，在可能广播的记账入口之前只提交一次反馈。
+	// 打空和打墙同样经过这里。若委托切枪或结算，原有生命周期入口会清掉旧枪反馈。
+	if (AGPPlayerController* Controller = Cast<AGPPlayerController>(Player.GetController()))
+	{
+		Controller->QueueWeaponRecoil(Player, Weapon.Recoil);
+		Controller->ShowShotImpacts(Player, Impacts, StaticSurfaceMask);
+	}
+
+	// GE 可同步触发死亡、清区和快照；必须先扣整发弹药。委托也可能切枪，故不再读取新枪参数。
+	RecordPlayerShot(Weapon, Weapon.GetWeaponType(), Weapon.GetClass(), true);
+	for (const FTargetPelletDamage& Entry : Targets)
+	{
+		if (Entry.Spec.IsValid() && Entry.ASC.IsValid() && IsValid(Source))
+		{
+			Source->ApplyGameplayEffectSpecToTarget(*Entry.Spec.Data, Entry.ASC.Get());
+		}
 	}
 	return true;
 }

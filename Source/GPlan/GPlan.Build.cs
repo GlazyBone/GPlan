@@ -8,6 +8,9 @@ public class GPlan : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
+		// 无界面俯视射击自动化继承引擎 FDummyViewport，其基类来自 RenderCore。
+		PrivateDependencyModuleNames.Add("RenderCore");
+
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "Niagara" });
         //加入Gas模块
         PublicDependencyModuleNames.AddRange(new string[] { "GameplayAbilities", "GameplayTags", "GameplayTasks", "UMG" });

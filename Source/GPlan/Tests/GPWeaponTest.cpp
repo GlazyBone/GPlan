@@ -8,8 +8,10 @@
 #include "AbilitySystem/GPGameplayTags.h"
 #include "Characters/GPPlayerCharacter.h"
 #include "Framework/GPPlayerController.h"
+#include "UI/GPCombatHUD.h"
 #include "Combat/GPWeaponComponent.h"
 #include "Combat/GPWeaponTrace.h"
+#include "Combat/GPDamage.h"
 #include "Characters/GPEnemyCharacter.h"
 #include "Characters/GPEnemyDummy.h"
 #include "Camera/CameraActor.h"
@@ -28,6 +30,12 @@
 #include "InputAction.h"
 #include "InputActionValue.h"
 #include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
+#include "DummyViewport.h"
+#include "Misc/ScopeExit.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/UnrealType.h"
 #include "Engine/GameInstance.h"
 #include "Engine/SkeletalMeshSocket.h"
 #include "Engine/World.h"
@@ -854,6 +862,33 @@ bool FGPWeaponGeometryTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("俯视准星与角色重合时沿角色前向"), Result.Hit.GetActor() == Near);
 	TestFalse(TEXT("拒绝无法与俯视平面相交的鼠标射线"), GPWeaponTrace::TraceShot(*Player, *Weapon,
 		Muzzle, 1000.0, Camera, Direction, true, false, Result));
+	// 固定随机流让散布边界可重复；圆锥角由与中心方向的点积反算，俯视则检查每条射线的 Z 分量。
+	FRandomStream SpreadRandom(7319);
+	for (int32 Index = 0; Index < 128; ++Index)
+	{
+		const FVector Spread = GPWeaponTrace::MakeSpreadDirection(Direction, FMath::DegreesToRadians(7.0f), false, SpreadRandom);
+		TestTrue(TEXT("圆锥弹片未超过配置半角"), FMath::Acos(FMath::Clamp(FVector::DotProduct(Direction, Spread), -1.0, 1.0))
+			<= FMath::DegreesToRadians(7.0f) + 1.e-5);
+	}
+	FRandomStream TopDownRandom(991);
+	for (int32 Index = 0; Index < 32; ++Index)
+	{
+		const FVector Spread = GPWeaponTrace::MakeSpreadDirection(Direction, FMath::DegreesToRadians(12.0f), true, TopDownRandom);
+		TestTrue(TEXT("俯视弹片只偏航且长度为一"), FMath::IsNearlyZero(Spread.Z) && FMath::IsNearlyEqual(Spread.Size(), 1.0f));
+	}
+	FRandomStream ZeroRandom(3);
+	TestTrue(TEXT("零角度不改变中心射向"), GPWeaponTrace::MakeSpreadDirection(Direction, 0.0f, false, ZeroRandom).Equals(Direction));
+	// 枪口射线逐颗独立查场景：中心线被窄墙挡住时，偏开的弹片仍可绕过该墙命中后方空间。
+	Cover->SetWorldLocation(FVector(180, 0, 200));
+	FGPWeaponShotContext ShotContext;
+	TestTrue(TEXT("准备一发共享枪管短段"), GPWeaponTrace::PrepareShot(*Player, *Weapon, Muzzle, 1000.0,
+		Muzzle, Direction, false, ShotContext));
+	FGPWeaponTraceResult CenterPellet, SidePellet;
+	GPWeaponTrace::TracePellet(*Player, *Weapon, ShotContext, Direction, 1000.0, CenterPellet);
+	GPWeaponTrace::TracePellet(*Player, *Weapon, ShotContext,
+		Direction.RotateAngleAxis(10.0f, FVector::UpVector), 1000.0, SidePellet);
+	TestTrue(TEXT("中心弹片被薄墙挡住"), CenterPellet.Hit.GetActor() == Wall);
+	TestFalse(TEXT("偏转弹片独立通过墙边"), SidePellet.Hit.GetActor() == Wall);
 	return true;
 }
 
@@ -1048,6 +1083,120 @@ bool FGPWeaponHitscanCloseTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPWeaponHitscanPelletsTest, "GPlan.Weapon.HitscanPellets",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FGPWeaponHitscanPelletsTest::RunTest(const FString& Parameters)
+{
+	FGPAmmoTestScene Scene(false, true);
+	auto* Rifle = Cast<AGPTestHitscanRifle>(Scene.Weapons->GetCurrentWeapon());
+	AGPEnemyCharacter* Enemy = Scene.World->SpawnActor<AGPEnemyCharacter>(FVector(550, 0, 200), FRotator::ZeroRotator);
+	ACameraActor* Camera = Scene.World->SpawnActor<ACameraActor>();
+	if (!TestTrue(TEXT("多弹片测试对象已生成"), Rifle && Enemy && Camera)) { return false; }
+	Rifle->SetBaseDamageForTest(8.0f);
+	Rifle->SetPelletsForTest(4, 0.0f);
+	AimTestCamera(*Camera, *Scene.Controller, FVector(0, 70, 220), Enemy->GetActorLocation());
+	UGPTestHPChangeListener* Listener = NewObject<UGPTestHPChangeListener>(Scene.World);
+	Enemy->OnHPChanged.AddUniqueDynamic(Listener, &UGPTestHPChangeListener::OnChanged);
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("四颗命中按每颗 8 点累计为 32"), Enemy->GetHP(), 68.0f);
+	TestEqual(TEXT("同一目标的一发只广播一次 HP 变化，证明只投递一份 GE"), Listener->Count, 1);
+	Scene.CheckAmmo(this, TEXT("四颗弹片只消耗一发"), 2, 2);
+	TestEqual(TEXT("一发多弹片不生成实体枪弹"), CountProjectiles(Scene.World), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPWeaponPelletTargetsTest, "GPlan.Weapon.HitscanPelletTargets",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FGPWeaponPelletTargetsTest::RunTest(const FString& Parameters)
+{
+	FGPAmmoTestScene Scene(false, true);
+	Scene.Controller->ClientSetHUD(AGPCombatHUD::StaticClass());
+	AGPCombatHUD* HUD = Scene.Controller->GetHUD<AGPCombatHUD>();
+	if (!TestNotNull(TEXT("通过控制器安装战斗 HUD"), HUD)) { return false; }
+	auto* Rifle = Cast<AGPTestHitscanRifle>(Scene.Weapons->GetCurrentWeapon());
+	AGPEnemyDummy* Left = SpawnHitscanDummy(Scene.World);
+	ACameraActor* Camera = Scene.World->SpawnActor<ACameraActor>();
+	if (!TestTrue(TEXT("混合命中测试场景"), Rifle && Left && Camera)) { return false; }
+	const FBodyInstance* Body = Left->GetMesh()->GetBodyInstance(TEXT("pelvis"), false);
+	FVector Muzzle;
+	if (!TestTrue(TEXT("枪口和躯干物理体有效"), Rifle->TryGetMuzzleLocation(Muzzle)
+		&& Body && Body->IsValidBodyInstance())) { return false; }
+
+	// 固定散布序列，不替换命中结果。以枪口为原点，沿 X 正向瞄准，三条射线到达 500 cm 处时
+	// (Y,Z) 约为 (-67,-63)、(-58,15)、(78,2)。左靶两个半径 16 cm 的球心上下相距 70 cm。
+	Rifle->SetPelletsForTest(3, 15.0f);
+	Rifle->SetBaseDamageForTest(8.0f);
+	Rifle->SetSpreadSeedForTest(27923);
+	Left->AddActorWorldOffset(Muzzle + FVector(500, -63, -59) - Body->GetBodyBounds().GetCenter());
+	AGPEnemyCharacter* Right = Scene.World->SpawnActor<AGPEnemyCharacter>(Muzzle + FVector(500, 78, 0), FRotator::ZeroRotator);
+	if (!TestNotNull(TEXT("右侧胶囊靶"), Right)) { return false; }
+	AimTestCamera(*Camera, *Scene.Controller, Muzzle, Muzzle + FVector(1000, 0, 0));
+	UGPTestHPChangeListener* LeftEvents = NewObject<UGPTestHPChangeListener>(Scene.World);
+	UGPTestHPChangeListener* RightEvents = NewObject<UGPTestHPChangeListener>(Scene.World);
+	Left->OnHPChanged.AddUniqueDynamic(LeftEvents, &UGPTestHPChangeListener::OnChanged);
+	Right->OnHPChanged.AddUniqueDynamic(RightEvents, &UGPTestHPChangeListener::OnChanged);
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("左靶一颗身体 8 加一颗头部 16"), Left->GetHP(), 76.0f);
+	TestEqual(TEXT("右靶独立受到一颗身体伤害"), Right->GetHP(), 92.0f);
+	TestEqual(TEXT("左靶只结算一次"), LeftEvents->Count, 1);
+	TestEqual(TEXT("右靶只结算一次"), RightEvents->Count, 1);
+	Scene.CheckAmmo(this, TEXT("一枪命中两敌只扣一发"), 2, 2);
+	TestEqual(TEXT("三个不同部位留下三个可见落点"), HUD->ImpactFlashes.Num(), 3);
+	TestEqual(TEXT("两身一头只留下一个金色 X"), HUD->HitMarkerType, EGPShotImpactType::EnemyHead);
+	const double HeadMarkerEnd = HUD->HitMarkerEndsAt;
+	TestTrue(TEXT("一发的 X 到期于当前时钟加 0.16 秒"), FMath::IsNearlyEqual(
+		HeadMarkerEnd - Scene.World->GetTimeSeconds(), 0.16, 0.001));
+
+	// 把枪口移入左靶躯干，再在枪管中间放一堵薄墙。第二枪全挡，第三枪撤墙后全部贴身命中。
+	Scene.World->Tick(LEVELTICK_TimeOnly, 0.125f);
+	const FVector CloseBody = Scene.Player->GetActorLocation() + FVector(120, 0, 0);
+	Left->AddActorWorldOffset(CloseBody - Body->GetBodyBounds().GetCenter());
+	Rifle->AddActorWorldOffset(CloseBody - Muzzle);
+	AActor* Wall = Scene.World->SpawnActor<AActor>();
+	UBoxComponent* Cover = NewObject<UBoxComponent>(Wall);
+	Wall->SetRootComponent(Cover);
+	Cover->SetBoxExtent(FVector(1, 15, 75));
+	Cover->SetCollisionProfileName(TEXT("BlockAll"));
+	Cover->RegisterComponent();
+	Cover->SetWorldLocation(CloseBody - FVector(70, 0, 0));
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("薄墙挡住所有弹片"), Left->GetHP(), 76.0f);
+	Scene.CheckAmmo(this, TEXT("全挡仍只消耗一发"), 1, 2);
+	if (TestEqual(TEXT("旧火花到期，薄墙共享短段只留一个落点"), HUD->ImpactFlashes.Num(), 1))
+	{
+		const FGPShotImpact& Impact = HUD->ImpactFlashes[0].Impact;
+		TestEqual(TEXT("枪管挡点归类为墙面"), Impact.Type, EGPShotImpactType::Surface);
+		TestTrue(TEXT("真实挡点在薄墙正面，法线朝向射手"), Impact.Point.Equals(CloseBody - FVector(71, 0, 0), 0.2)
+			&& Impact.Normal.Equals(-FVector::ForwardVector, 0.01));
+	}
+	TestEqual(TEXT("打墙没有刷新上一次 X"), HUD->HitMarkerEndsAt, HeadMarkerEnd);
+	Cover->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("贴身三颗身体弹片合计再扣 24"), Left->GetHP(), 52.0f);
+	TestEqual(TEXT("贴身只增加一次 HP 回调"), LeftEvents->Count, 2);
+	TestEqual(TEXT("后方靶没有受到额外伤害"), RightEvents->Count, 1);
+	Scene.CheckAmmo(this, TEXT("末发消耗完毕"), 0, 2);
+	TestTrue(TEXT("末发自动换弹"), Scene.Weapons->GetReloadState() == EGPReloadState::Reloading);
+	if (TestEqual(TEXT("三颗贴身弹片只增加一个可见落点"), HUD->ImpactFlashes.Num(), 2))
+	{
+		const FGPShotImpact& Impact = HUD->ImpactFlashes.Last().Impact;
+		TestEqual(TEXT("贴身命中躯干归类为身体"), Impact.Type, EGPShotImpactType::EnemyBody);
+		TestTrue(TEXT("短段命中在半径 16 cm 的躯干表面"), FMath::IsNearlyEqual(
+			FVector::Distance(Impact.Point, CloseBody), 16.0, 0.2));
+	}
+	TestEqual(TEXT("后一发身体标记为白色"), HUD->HitMarkerType, EGPShotImpactType::EnemyBody);
+	TestTrue(TEXT("末发已刷新 X"), HUD->HitMarkerEndsAt > HeadMarkerEnd);
+	Scene.World->Tick(LEVELTICK_TimeOnly, 0.25f);
+	HUD->PruneImpacts(Scene.World->GetTimeSeconds());
+	TestEqual(TEXT("0.25 秒后只有墙点仍可见"), HUD->ImpactFlashes.Num(), 1);
+	Scene.World->Tick(LEVELTICK_TimeOnly, 0.25f);
+	HUD->PruneImpacts(Scene.World->GetTimeSeconds());
+	TestTrue(TEXT("超过 0.45 秒的墙点到期"), HUD->ImpactFlashes.IsEmpty());
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPWeaponHitscanDamageTest, "GPlan.Weapon.HitscanDamage",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -1136,6 +1285,405 @@ bool FGPWeaponHitscanSwitchTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("持即时命中武器时仍可激活环射"), Scene.ASC->TryActivateAbility(Burst));
 	TestEqual(TEXT("环射继续生成配置的四颗实体弹丸"), CountProjectiles(Scene.World), 4);
 	Scene.CheckAmmo(this, TEXT("环射不消耗枪弹"), 2, 2);
+	return true;
+}
+
+namespace
+{
+	/** 只为真实鼠标反投影提供屏幕尺寸和像素位置。NullRHI 视口无需分配渲染资源。 */
+	class FGPRecoilTestViewport : public FDummyViewport
+	{
+	public:
+		explicit FGPRecoilTestViewport(UGameViewportClient* Client) : FDummyViewport(Client)
+		{
+			SizeX = 800;
+			SizeY = 600;
+		}
+
+		virtual void GetMousePos(FIntPoint& Position, bool bLocalPosition) override
+		{
+			Position = FIntPoint(400, 300);
+		}
+	};
+
+	/** 无界面场景没有常规 LocalPlayer 的输入循环，推进真实世界时钟后调用同一个旋转入口。 */
+	void AdvanceRecoilView(FGPAmmoTestScene& Scene, float Seconds)
+	{
+		Scene.World->Tick(LEVELTICK_TimeOnly, Seconds);
+		Scene.Controller->UpdateRotation(Scene.World->GetDeltaSeconds());
+	}
+
+	double RecoilViewPitch(const FGPAmmoTestScene& Scene)
+	{
+		return FRotator::NormalizeAxis(Scene.Controller->GetControlRotation().Pitch);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPRecoilHitscanTest, "GPlan.Weapon.Recoil.Hitscan",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FGPRecoilHitscanTest::RunTest(const FString& Parameters)
+{
+	FGPAmmoTestScene Scene(false, true);
+	auto* Rifle = Cast<AGPTestHitscanRifle>(Scene.Weapons->GetCurrentWeapon());
+	AGPEnemyCharacter* Enemy = Scene.World->SpawnActor<AGPEnemyCharacter>(FVector(550, 0, 200), FRotator::ZeroRotator);
+	ACameraActor* Camera = Scene.World->SpawnActor<ACameraActor>();
+	if (!TestTrue(TEXT("真实即时命中场景"), Rifle && Enemy && Camera && Scene.Controller->PlayerCameraManager)) { return false; }
+	FGPWeaponRecoilSettings& Settings = Rifle->GetRecoilForTest();
+	Settings.PitchPerShot = 12;
+	Settings.YawByShot.EditorCurveData.AddKey(1, 4);
+	Settings.KickDuration = 0.125f;
+	Settings.RecoveryDelay = 0.25f;
+	Settings.RecoveryDegreesPerSecond = 32;
+	const FVector View(0, 70, 220);
+	AimTestCamera(*Camera, *Scene.Controller, View, Enemy->GetActorLocation());
+
+	Rifle->SetHitscanEffectForTest(false);
+	FireTestShot(*Scene.Player);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestTrue(TEXT("缺少 GE，整发失败且控制角未动"), Scene.Controller->GetControlRotation().IsNearlyZero());
+	Scene.CheckAmmo(this, TEXT("失败未扣弹"), 3, 2);
+	Rifle->SetHitscanEffectForTest(true);
+
+	// 首发命中当前视点的目标；同时把控制器置于俯仰限制前 1°、偏航跨 ±180° 前 1°。
+	Scene.Controller->PlayerCameraManager->ViewPitchMax = 30;
+	Scene.Controller->SetControlRotation(FRotator(29, 179, 0));
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("首发仍从射击前的视点查询并同步扣血"), Enemy->GetHP(), 75.0f);
+	TestEqual(TEXT("提交反馈不会同步转动瞄准"), RecoilViewPitch(Scene), 29.0);
+	Scene.CheckAmmo(this, TEXT("首发只扣一发"), 2, 2);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestEqual(TEXT("12° 上抬实际只动到俯仰边界"), RecoilViewPitch(Scene), 30.0);
+	TestEqual(TEXT("正偏航跨 ±180° 后仍向右 4°"),
+		FRotator::NormalizeAxis(Scene.Controller->GetControlRotation().Yaw), -177.0);
+	for (int32 Frame = 0; Frame < 4; ++Frame) { AdvanceRecoilView(Scene, 0.125f); }
+	TestEqual(TEXT("只从极限回正实际上抬的 1°，停止后不再转"), RecoilViewPitch(Scene), 29.0);
+	TestEqual(TEXT("跨界偏航沿最短方向收回 4°"), FRotator::NormalizeAxis(Scene.Controller->GetControlRotation().Yaw), 179.0);
+
+	Rifle->SetPelletsForTest(4, 0);
+	Scene.Controller->SetControlRotation(FRotator::ZeroRotator);
+	AimTestCamera(*Camera, *Scene.Controller, View, FVector(500, 700, 300));
+	FireTestShot(*Scene.Player);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestEqual(TEXT("四颗全部打空也只上抬一发的 12°"), RecoilViewPitch(Scene), 12.0);
+	TestEqual(TEXT("打空没有额外伤害"), Enemy->GetHP(), 75.0f);
+	Scene.CheckAmmo(this, TEXT("四弹片仍只扣一发"), 1, 2);
+	for (int32 Frame = 0; Frame < 5; ++Frame) { AdvanceRecoilView(Scene, 0.125f); }
+
+	AActor* Wall = Scene.World->SpawnActor<AActor>();
+	UBoxComponent* Box = NewObject<UBoxComponent>(Wall);
+	Wall->SetRootComponent(Box);
+	Box->SetBoxExtent(FVector(10, 100, 100));
+	Box->SetCollisionProfileName(TEXT("BlockAll"));
+	Box->RegisterComponent();
+	Wall->SetActorLocation(FVector(200, 0, 200));
+	AimTestCamera(*Camera, *Scene.Controller, View, Enemy->GetActorLocation());
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("墙后目标未中弹"), Enemy->GetHP(), 75.0f);
+	TestTrue(TEXT("打墙的末发开始自动换弹"), Scene.Weapons->GetReloadState() == EGPReloadState::Reloading);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestEqual(TEXT("自动换弹保留末发的一次反馈"), RecoilViewPitch(Scene), 12.0);
+	FireTestShot(*Scene.Player);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestEqual(TEXT("空匣再次按下无新增后坐力"), RecoilViewPitch(Scene), 12.0);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestEqual(TEXT("换弹仍平滑回正，每 0.125 秒收回 4°"), RecoilViewPitch(Scene), 8.0);
+
+	// 调用 Input_Look 使用的引擎轴入口，保留项目灵敏度。压回 5° 后余额只剩 3°，
+	// 即使本帧可回正 4° 也应停在零位。测试手动更新，需自行清空本帧的轴累计量。
+	Scene.Controller->AddPitchInput(1.0f);
+	const float InputScale = static_cast<float>(Scene.Controller->RotationInput.Pitch);
+	Scene.Controller->RotationInput = FRotator::ZeroRotator;
+	if (!TestTrue(TEXT("该控制器支持俯仰轴输入"), !FMath::IsNearlyZero(InputScale))) { return false; }
+	Scene.Controller->AddPitchInput(-5.0f / InputScale);
+	AdvanceRecoilView(Scene, 0.125f);
+	Scene.Controller->RotationInput = FRotator::ZeroRotator;
+	TestTrue(TEXT("实际输入下压后只回收余额，不越过零"), FMath::IsNearlyZero(RecoilViewPitch(Scene), 0.001));
+	AdvanceRecoilView(Scene, 0.125f);
+	TestTrue(TEXT("压枪与回正结束后控制角保持不动"), FMath::IsNearlyZero(RecoilViewPitch(Scene), 0.001));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPRecoilLifecycleTest, "GPlan.Weapon.Recoil.Lifecycle",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FGPRecoilLifecycleTest::RunTest(const FString& Parameters)
+{
+	for (int32 Scenario = 0; Scenario < 4; ++Scenario)
+	{
+		FGPAmmoTestScene Scene(false, true);
+		Scene.Controller->ClientSetHUD(AGPCombatHUD::StaticClass());
+		AGPCombatHUD* HUD = Scene.Controller->GetHUD<AGPCombatHUD>();
+		auto* Rifle = Cast<AGPTestHitscanRifle>(Scene.Weapons->GetCurrentWeapon());
+		ACameraActor* Camera = Scene.World->SpawnActor<ACameraActor>();
+		AGPEnemyCharacter* Contact = Scene.World->SpawnActor<AGPEnemyCharacter>(FVector(600, 0, 220), FRotator::ZeroRotator);
+		if (!TestTrue(TEXT("生命周期场景"), Rifle && Camera && HUD && Contact)) { return false; }
+		AimTestCamera(*Camera, *Scene.Controller, FVector(0, 70, 220), FVector(600, 0, 220));
+		Rifle->GetRecoilForTest().PitchPerShot = 12;
+		TestTrue(TEXT("本地持枪 Pawn 满足准星显示条件"), Scene.Controller->GetCombatHUDCharacter() == Scene.Player);
+
+		// 切枪由真实扣弹委托同步触发，应清掉刚提交的反馈，旧枪也不能继续开火。
+		if (Scenario == 0)
+		{
+			UGPTestWeaponListener* Listener = NewObject<UGPTestWeaponListener>(Scene.Player);
+			Listener->Component = Scene.Weapons;
+			Listener->bEquipPistolOnAmmoChanged = true;
+			Scene.Weapons->OnAmmoChanged.AddUniqueDynamic(Listener, &UGPTestWeaponListener::RecordAmmoChanged);
+			FireTestShot(*Scene.Player);
+			TestEqual(TEXT("扣弹委托已同步切枪"), Scene.Weapons->GetCurrentWeapon()->GetWeaponType(), EGPWeaponType::Pistol);
+			TestEqual(TEXT("命中后同步切枪，旧枪提示已被清理"), Contact->GetHP(), 75.0f);
+			TestTrue(TEXT("切枪清理标记和落点"), HUD->HitMarkerEndsAt == 0 && HUD->ImpactFlashes.IsEmpty());
+			TestTrue(TEXT("切枪后准星继续显示"), Scene.Controller->GetCombatHUDCharacter() == Scene.Player);
+			AdvanceRecoilView(Scene, 0.125f);
+			TestTrue(TEXT("旧枪待施加量被清掉"), Scene.Controller->GetControlRotation().IsNearlyZero());
+			continue;
+		}
+
+		// 先形成可回收余额，再排入一发尚未上抬的反馈。退出后两种角度都不能再改变镜头。
+		FireTestShot(*Scene.Player);
+		TestTrue(TEXT("一次真实命中产生 X 和火花"), HUD->HitMarkerEndsAt > Scene.World->GetTimeSeconds()
+			&& HUD->ImpactFlashes.Num() == 1);
+		AdvanceRecoilView(Scene, 0.125f);
+		TestEqual(TEXT("清理前实际形成 12° 余额"), RecoilViewPitch(Scene), 12.0);
+		FireTestShot(*Scene.Player);
+		Scene.CheckAmmo(this, TEXT("清理前第二发确实成功"), 1, 2);
+		switch (Scenario)
+		{
+		case 1:
+		{
+			Scene.Controller->UnPossess();
+			TestNull(TEXT("失去 Pawn 时隐藏准星"), Scene.Controller->GetCombatHUDCharacter());
+			AGPPlayerCharacter* NextPawn = Scene.World->SpawnActor<AGPPlayerCharacter>(FVector(0, 500, 200), FRotator::ZeroRotator);
+			if (!TestNotNull(TEXT("新 Pawn"), NextPawn)) { return false; }
+			Scene.Controller->Possess(NextPawn);
+			TestEqual(TEXT("已接管新 Pawn"), Scene.Controller->GetPawn(), static_cast<APawn*>(NextPawn));
+			FireTestShot(*Scene.Player);
+			Scene.CheckAmmo(this, TEXT("旧 Pawn 不再开火"), 1, 2);
+			break;
+		}
+		case 2:
+		{
+			// 直接写 HP 只会刷新血量。经敌方 ASC 投递致死 Data.Damage，才会经过正式死亡回调。
+			AGPEnemyCharacter* Attacker = Scene.World->SpawnActor<AGPEnemyCharacter>(FVector(800, 0, 200), FRotator::ZeroRotator);
+			UAbilitySystemComponent* Source = Attacker ? Attacker->GetAbilitySystemComponent() : nullptr;
+			if (!TestNotNull(TEXT("致死伤害的来源 ASC"), Source)) { return false; }
+			const FGameplayEffectSpecHandle Death = GPDamage::MakeSpec(*Source, Attacker, *Attacker,
+				UGPTestHitscanDamage::StaticClass(), Scene.Player->GetHP());
+			if (!TestTrue(TEXT("创建有效的真实致死伤害 Spec"), Death.IsValid())) { return false; }
+			Source->ApplyGameplayEffectSpecToTarget(*Death.Data, Scene.ASC);
+			TestTrue(TEXT("玩家经真实 GAS 伤害回调死亡"), Scene.Player->IsDead());
+			break;
+		}
+		case 3:
+		{
+			// 常规 LocalPlayer 接入时 UE 为控制器初始化 CurrentMouseCursor。无界面也走同一个入口。
+			Scene.Controller->SetPlayer(NewObject<ULocalPlayer>(GEngine));
+			AGPGameMode* Mode = Scene.World->GetAuthGameMode<AGPGameMode>();
+			Mode->KillsToWin = 1;
+			Mode->NotifyEnemyKilled(Scene.World->SpawnActor<AActor>());
+			TestTrue(TEXT("权威 GameMode 已完成结算"), Mode->IsMatchEnded());
+			TestNull(TEXT("结算时隐藏准星"), Scene.Controller->GetCombatHUDCharacter());
+			TestTrue(TEXT("结算时使用普通指针"), Scene.Controller->GetMouseCursor() == EMouseCursor::Default);
+			break;
+		}
+		default:
+			break;
+		}
+		TestTrue(TEXT("生命周期同步清理 X 和短暂落点"), HUD->HitMarkerEndsAt == 0 && HUD->ImpactFlashes.IsEmpty());
+		const FRotator KeptView = Scene.Controller->GetControlRotation();
+		for (int32 Frame = 0; Frame < 4; ++Frame)
+		{
+			AdvanceRecoilView(Scene, 0.125f);
+			TestTrue(TEXT("旧反馈不再写入控制器"), Scene.Controller->GetControlRotation().Equals(KeptView, 0.001));
+		}
+		if (Scenario == 2)
+		{
+			TestNull(TEXT("死亡 Pawn 不显示准星"), Scene.Controller->GetCombatHUDCharacter());
+			TestTrue(TEXT("旧图的死亡应直接结算，战役重生另由检查点用例验证"),
+				Scene.World->GetAuthGameMode<AGPGameMode>()->IsMatchEnded());
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPRecoilCameraModesTest, "GPlan.Weapon.Recoil.CameraModes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FGPRecoilCameraModesTest::RunTest(const FString& Parameters)
+{
+	FGPAmmoTestScene Scene(false, true);
+	Scene.Controller->ClientSetHUD(AGPCombatHUD::StaticClass());
+	AGPCombatHUD* HUD = Scene.Controller->GetHUD<AGPCombatHUD>();
+	auto* Rifle = Cast<AGPTestHitscanRifle>(Scene.Weapons->GetCurrentWeapon());
+	ACameraActor* Camera = Scene.World->SpawnActor<ACameraActor>();
+	AGPEnemyCharacter* Contact = Scene.World->SpawnActor<AGPEnemyCharacter>(FVector(600, 0, 220), FRotator::ZeroRotator);
+	if (!TestTrue(TEXT("切镜场景"), Rifle && Camera && HUD && Contact)) { return false; }
+
+	// C++ 直接调用不依赖 UFUNCTION，单测即使通过，动画蓝图也可能找不到原来的纯函数节点。
+	// 保留蓝图中已保存的函数名，通过反射调用，验证节点在切镜前后读到的确实是俯视状态。
+	UFunction* TopDownQuery = Scene.Player->FindFunction(TEXT("IsTopDownCameraMode"));
+	if (!TestTrue(TEXT("俯视查询保留蓝图纯函数且无输入参数"), TopDownQuery
+		&& TopDownQuery->HasAllFunctionFlags(FUNC_BlueprintCallable | FUNC_BlueprintPure)
+		&& TopDownQuery->NumParms == 1)) { return false; }
+	const FBoolProperty* ReturnValue = CastField<FBoolProperty>(TopDownQuery->GetReturnProperty());
+	if (!TestNotNull(TEXT("俯视查询返回布尔值"), ReturnValue)) { return false; }
+	auto ReadTopDown = [&]()
+	{
+		FStructOnScope Params(TopDownQuery);
+		Scene.Player->ProcessEvent(TopDownQuery, Params.GetStructMemory());
+		return ReturnValue->GetPropertyValue_InContainer(Params.GetStructMemory());
+	};
+	TestFalse(TEXT("动画蓝图在第一人称读取非俯视"), ReadTopDown());
+
+	// NullRHI 下只提供屏幕尺寸和鼠标坐标。开火仍经本地玩家、UE 投影和真实即时命中。
+	UGameViewportClient* ViewportClient = NewObject<UGameViewportClient>(GEngine);
+	FGPRecoilTestViewport Viewport(ViewportClient);
+	ViewportClient->Viewport = &Viewport;
+	ULocalPlayer* LocalPlayer = NewObject<ULocalPlayer>(GEngine);
+	LocalPlayer->ViewportClient = ViewportClient;
+	LocalPlayer->Origin = FVector2D::ZeroVector;
+	LocalPlayer->Size = FVector2D(1, 1);
+	Scene.Controller->SetPlayer(LocalPlayer);
+	ON_SCOPE_EXIT { ViewportClient->Viewport = nullptr; };
+
+	FGPWeaponRecoilSettings& Settings = Rifle->GetRecoilForTest();
+	Settings.PitchByShot.EditorCurveData.AddKey(1, 6);
+	Settings.PitchByShot.EditorCurveData.AddKey(2, 11);
+	Settings.BurstResetDelay = 5;
+	AimTestCamera(*Camera, *Scene.Controller, FVector(0, 70, 220), FVector(600, 0, 220));
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("切镜前已有白色身体 X"), HUD->HitMarkerType, EGPShotImpactType::EnemyBody);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestEqual(TEXT("第一人称首发抬 6°"), RecoilViewPitch(Scene), 6.0);
+
+	Scene.Player->SetCameraMode(EGPCameraMode::ThirdPerson);
+	if (!TestTrue(TEXT("已真实进入相机过渡"), Scene.Player->IsCameraTransitioning())) { return false; }
+	TestNull(TEXT("过渡隐藏准星"), Scene.Controller->GetCombatHUDCharacter());
+	TestEqual(TEXT("过渡同步清理尚未到期的旧 X"), HUD->HitMarkerEndsAt, 0.0);
+	FireTestShot(*Scene.Player);
+	Scene.CheckAmmo(this, TEXT("过渡中的一发也实际扣弹"), 1, 2);
+	TestEqual(TEXT("过渡中的一发没有画面提示"), HUD->HitMarkerEndsAt, 0.0);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestEqual(TEXT("过渡不施加新反馈"), RecoilViewPitch(Scene), 6.0);
+	for (int32 Frame = 0; Frame < 4; ++Frame)
+	{
+		AdvanceRecoilView(Scene, 0.125f);
+		Scene.Player->Tick(Scene.World->GetDeltaSeconds());
+	}
+	if (!TestFalse(TEXT("第三人称已稳定"), Scene.Player->IsCameraTransitioning())) { return false; }
+	TestTrue(TEXT("第三人称稳定后恢复准星"), Scene.Controller->GetCombatHUDCharacter() == Scene.Player);
+	TestEqual(TEXT("过渡后无旧回正"), RecoilViewPitch(Scene), 6.0);
+	FireTestShot(*Scene.Player);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestEqual(TEXT("第三人称的新一轮仍查首键 6°"), RecoilViewPitch(Scene), 12.0);
+
+	// 第三发已用尽弹匣。完成切镜后用正式快照入口装入一发，保持俯视测试走同一射击链。
+	FGPWeaponSnapshot Snapshot;
+	if (!TestTrue(TEXT("导出真实测试槽位"), Scene.Weapons->ExportWeaponSnapshot(Snapshot))) { return false; }
+	Snapshot.Slots.FindChecked(EGPWeaponType::Rifle).MagazineAmmo = 1;
+	Scene.Player->SetCameraMode(EGPCameraMode::TopDown);
+	for (int32 Frame = 0; Frame < 4; ++Frame)
+	{
+		AdvanceRecoilView(Scene, 0.125f);
+		Scene.Player->Tick(Scene.World->GetDeltaSeconds());
+	}
+	if (!TestTrue(TEXT("俯视已稳定"), Scene.Player->IsTopDownCameraMode() && !Scene.Player->IsCameraTransitioning())) { return false; }
+	TestTrue(TEXT("动画蓝图在俯视模式读取俯视"), ReadTopDown());
+	TestTrue(TEXT("战斗 HUD 俯视使用十字鼠标"), Scene.Controller->GetMouseCursor() == EMouseCursor::Crosshairs);
+	if (!TestTrue(TEXT("还原带一发的步枪槽位"), Scene.Weapons->RestoreWeaponSnapshot(Snapshot))) { return false; }
+	Rifle = CastChecked<AGPTestHitscanRifle>(Scene.Weapons->GetCurrentWeapon());
+	Rifle->GetRecoilForTest().PitchPerShot = 12;
+	Rifle->GetRecoilForTest().YawByShot.EditorCurveData.AddKey(1, 4);
+	FVector Muzzle;
+	if (!TestTrue(TEXT("俯视枪口有效"), Rifle->TryGetMuzzleLocation(Muzzle))) { return false; }
+	// 用正中的鼠标像素反投影到枪口高度；把敌人放在该水平射线上检验 HUD 俯视路径。
+	Contact->SetActorLocation(Muzzle + FVector(550, 0, 0));
+	AimTestCamera(*Camera, *Scene.Controller, Muzzle + FVector(-100, 0, 500), Contact->GetActorLocation());
+	FVector MouseOrigin, MouseDirection;
+	if (!TestTrue(TEXT("实际俯视鼠标反投影成功"), Scene.Player->GetWeaponAimRay(MouseOrigin, MouseDirection))) { return false; }
+	const FRotator TopDownView = Scene.Controller->GetControlRotation();
+	FireTestShot(*Scene.Player);
+	Scene.CheckAmmo(this, TEXT("俯视射击真实耗弹"), 0, 2);
+	TestEqual(TEXT("俯视准确命中，HUD 同样获得身体 X"), HUD->HitMarkerType, EGPShotImpactType::EnemyBody);
+	AdvanceRecoilView(Scene, 0.125f);
+	TestTrue(TEXT("俯视开火两轴均无后坐力"), Scene.Controller->GetControlRotation().Equals(TopDownView, 0.001));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPCombatHUDLayoutTest, "GPlan.Weapon.Feedback.Layout",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FGPCombatHUDLayoutTest::RunTest(const FString& Parameters)
+{
+	// 输入用视口像素；宽屏、分区和安全区都应换算为当前画布的像素。
+	TestEqual(TEXT("1080p 的中心"), AGPCombatHUD::ResolveMarkerAnchor(FIntRect(0, 0, 1920, 1080),
+		FVector2D::ZeroVector, false, {}).Get(FVector2D::ZeroVector), FVector2D(960, 540));
+	TestEqual(TEXT("超宽屏仍以视图中心为准"), AGPCombatHUD::ResolveMarkerAnchor(FIntRect(0, 0, 3440, 1440),
+		FVector2D::ZeroVector, false, {}).Get(FVector2D::ZeroVector), FVector2D(1720, 720));
+	const FIntRect ViewRect(960, 20, 1920, 1060);
+	const FVector2D CanvasOrigin(960, 36);
+	TestEqual(TEXT("先求实际视图中心，再减画布偏移"), AGPCombatHUD::ResolveMarkerAnchor(ViewRect, CanvasOrigin,
+		false, {}).Get(FVector2D::ZeroVector), FVector2D(480, 504));
+	TestFalse(TEXT("俯视没有鼠标时无锚点，绘制入口不会补一个中心准星"), AGPCombatHUD::ResolveMarkerAnchor(
+		ViewRect, CanvasOrigin, true, {}).IsSet());
+	TestFalse(TEXT("俯视鼠标在另一个玩家视图时不画 X"), AGPCombatHUD::ResolveMarkerAnchor(
+		ViewRect, CanvasOrigin, true, FVector2D(600, 500)).IsSet());
+	TestEqual(TEXT("俯视 X 跟随鼠标且减去画布偏移"), AGPCombatHUD::ResolveMarkerAnchor(
+		ViewRect, CanvasOrigin, true, FVector2D(1320, 420)).Get(FVector2D::ZeroVector), FVector2D(360, 384));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPCombatHUDHitscanTest, "GPlan.Weapon.Feedback.Hitscan",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FGPCombatHUDHitscanTest::RunTest(const FString& Parameters)
+{
+	FGPAmmoTestScene Scene(false, true);
+	Scene.Controller->ClientSetHUD(AGPCombatHUD::StaticClass());
+	AGPCombatHUD* HUD = Scene.Controller->GetHUD<AGPCombatHUD>();
+	auto* Rifle = Cast<AGPTestHitscanRifle>(Scene.Weapons->GetCurrentWeapon());
+	AGPEnemyCharacter* Enemy = Scene.World->SpawnActor<AGPEnemyCharacter>(FVector(550, 0, 200), FRotator::ZeroRotator);
+	ACameraActor* Camera = Scene.World->SpawnActor<ACameraActor>();
+	if (!TestTrue(TEXT("实际武器、战斗 HUD、敌人及测试相机"), HUD && Rifle && Enemy && Camera)) { return false; }
+	const FVector View(0, 70, 220);
+	AimTestCamera(*Camera, *Scene.Controller, View, FVector(500, 700, 300));
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("打空没有伪造的射程终点"), HUD->ImpactFlashes.Num(), 0);
+	TestEqual(TEXT("打空不显示 X"), HUD->HitMarkerEndsAt, 0.0);
+	Scene.CheckAmmo(this, TEXT("打空仍是有效射击"), 2, 2);
+
+	AimTestCamera(*Camera, *Scene.Controller, View, Enemy->GetActorLocation());
+	// 弹片先实际接触敌人，聚合伤害才溢出。已收集的落点不能越过整发成功边界。
+	Rifle->SetPelletsForTest(4, 0);
+	Rifle->SetBaseDamageForTest(TNumericLimits<float>::Max());
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("伤害聚合失败不提交已收集落点"), HUD->ImpactFlashes.Num(), 0);
+	TestEqual(TEXT("失败也不提交 X"), HUD->HitMarkerEndsAt, 0.0);
+	TestEqual(TEXT("失败整发未伤敌"), Enemy->GetHP(), 100.0f);
+	Scene.CheckAmmo(this, TEXT("失败整发不耗弹"), 2, 2);
+
+	Rifle->SetBaseDamageForTest(0);
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("四颗重合仍只有一个敌人短闪"), HUD->ImpactFlashes.Num(), 1);
+	TestEqual(TEXT("普通身体命中为白色标记"), HUD->HitMarkerType, EGPShotImpactType::EnemyBody);
+	TestEqual(TEXT("零伤害接触也能提示且不扣血"), Enemy->GetHP(), 100.0f);
+	Scene.CheckAmmo(this, TEXT("四弹片仍只扣一发"), 1, 2);
+	Scene.World->Tick(LEVELTICK_TimeOnly, 0.125f);
+	HUD->PruneImpacts(Scene.World->GetTimeSeconds());
+	TestEqual(TEXT("0.10 秒火花先到期"), HUD->ImpactFlashes.Num(), 0);
+	TestEqual(TEXT("0.16 秒的 X 此时仍存在"), HUD->HitMarkerType, EGPShotImpactType::EnemyBody);
+	Scene.World->Tick(LEVELTICK_TimeOnly, 0.125f);
+	HUD->PruneImpacts(Scene.World->GetTimeSeconds());
+	TestEqual(TEXT("X 到期清除颜色"), HUD->HitMarkerType, EGPShotImpactType::Surface);
+	TestEqual(TEXT("X 到期时间归零"), HUD->HitMarkerEndsAt, 0.0);
+
+	Scene.Controller->ClientSetHUD(AHUD::StaticClass());
+	TestNull(TEXT("旧地图的 HUD 没有战斗反馈类型"), Scene.Controller->GetHUD<AGPCombatHUD>());
+	Rifle->SetPelletsForTest(1, 0);
+	Rifle->SetBaseDamageForTest(25);
+	FireTestShot(*Scene.Player);
+	TestEqual(TEXT("旧 HUD 下真实开火和伤害均有效"), Enemy->GetHP(), 75.0f);
+	Scene.CheckAmmo(this, TEXT("旧 HUD 下消耗末发"), 0, 2);
 	return true;
 }
 

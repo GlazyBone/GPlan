@@ -141,7 +141,15 @@ private:
 	void BeginReload();
 	void FinishReload();
 	bool CanUsePlayerWeapon() const;
+	/**
+	 * 玩家射击已经成立时调用一次。按开火时的枪型和类扣弹，末发处理停火与换弹。
+	 * 实体弹丸在生成时已播放表现，只有即时命中需要在这里补播。广播可能让玩家同步切枪。
+	 */
 	void RecordPlayerShot(AGPWeaponBase& Weapon, EGPWeaponType Type, TSubclassOf<AGPWeaponBase> WeaponClass, bool bPlayEffects);
+	/**
+	 * FirePlayerShot 已确认权威、当前武器和开火条件。这里完成瞄准查询、扣弹和 GAS 伤害投递。
+	 * 返回值表示这一发是否成功射出。打空、撞墙或目标无敌都算成功，调用方不能再扣弹。
+	 */
 	bool FireHitscan(AGPPlayerCharacter& Player, AGPWeaponBase& Weapon);
 	bool CanReloadCurrent() const;
 	void NotifyAmmoChanged();

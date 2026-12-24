@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "Combat/GPWeaponRecoilSettings.h"
 #include "Combat/GPWeaponTypes.h"
 #include "GPWeaponBase.generated.h"
 
@@ -54,7 +55,7 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Fire")
 	TSubclassOf<AGPProjectile> ProjectileClass;
 
-	/** 开火间隔 */
+	/** 按住开火时两次发射之间的秒数。StartFire 立即打出首发，再按此间隔触发整发射击。 */
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Fire")
 	float FireRate = 0.15f;
 
@@ -70,7 +71,7 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Effects")
 	TObjectPtr<UNiagaraSystem> MuzzleFire;
 
-	/** 子弹基础伤害 */
+	/** 单颗弹丸或单条即时命中射线的身体伤害，单位 HP。头部倍率只作用于实际命中头部的射线。 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Weapon|Damage", meta = (ClampMin = "0.0", UIMin = "0.0"))
 	float BaseDamage = 25.0f;
 
@@ -85,6 +86,21 @@ protected:
 	/** 命中目标头部物理体时的伤害倍率。 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Weapon|Hitscan", meta = (ClampMin = "1.0"))
 	float HeadshotMultiplier = 2.0f;
+
+	/** 一发弹药对应的即时命中射线数。默认 1 条，霰弹枪可增加弹片数，整发仍只消耗一发弹药。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Weapon|Hitscan", meta = (ClampMin = "1", ClampMax = "32"))
+	int32 PelletsPerShot = 1;
+
+	/** 射线相对枪口中心方向的最大偏角，单位度。0 表示精准射击，俯视角仅左右散布。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Weapon|Hitscan", meta = (ClampMin = "0.0", ClampMax = "45.0", Units = "deg"))
+	float SpreadHalfAngleDegrees = 0.0f;
+
+	/** 玩家即时命中的本地镜头反馈。与弹片散布分开配置，首发按开火前的准星结算。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Weapon")
+	FGPWeaponRecoilSettings Recoil;
+
+	/** 每把枪独立保存散布序列。连续开火沿用上次采样后的状态，其他武器的开火不会改动它。 */
+	FRandomStream SpreadRandom;
 
 	//内部状态
 	FTimerHandle FireTimerHandle;//开火计时器

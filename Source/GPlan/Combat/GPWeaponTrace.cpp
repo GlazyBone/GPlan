@@ -144,60 +144,103 @@ bool GPWeaponTrace::TraceShot(const ACharacter& Shooter, const AActor& Weapon, c
 	const FVector& ViewOrigin, const FVector& ViewDirection, bool bTopDown, bool bDebug,
 	FGPWeaponTraceResult& OutResult)
 {
+	FGPWeaponShotContext Context;
+	if (!PrepareShot(Shooter, Weapon, Muzzle, Range, ViewOrigin, ViewDirection, bTopDown, Context, bDebug)) { return false; }
+	TracePellet(Shooter, Weapon, Context, Context.CenterDirection, Range, OutResult);
+	return true;
+}
+
+FVector GPWeaponTrace::MakeSpreadDirection(const FVector& CenterDirection, float HalfAngleRadians, bool bTopDown, FRandomStream& Random)
+{
+	const FVector Center = CenterDirection.GetSafeNormal();
+	if (HalfAngleRadians <= 0.0f || Center.IsNearlyZero()) { return Center; }
+	if (bTopDown)
+	{
+		return Center.RotateAngleAxis(Random.FRandRange(-FMath::RadiansToDegrees(HalfAngleRadians),
+			FMath::RadiansToDegrees(HalfAngleRadians)), FVector::UpVector).GetSafeNormal2D();
+	}
+	// cos(theta) 均匀采样可令球冠内立体角均匀；直接均匀采 theta 会让弹片挤在轴心。
+	const float CosTheta = Random.FRandRange(FMath::Cos(HalfAngleRadians), 1.0f);
+	const float SinTheta = FMath::Sqrt(FMath::Max(0.0f, 1.0f - CosTheta * CosTheta));
+	const float Phi = Random.FRandRange(0.0f, 2.0f * PI);
+	// 在垂直于射向的平面上取两个轴。竖直瞄准时和世界上方向叉乘为零，需要备用轴。
+	const FVector Right = FVector::CrossProduct(Center, FVector::UpVector).GetSafeNormal();
+	const FVector BasisRight = Right.IsNearlyZero() ? FVector::RightVector : Right;
+	const FVector BasisUp = FVector::CrossProduct(BasisRight, Center).GetSafeNormal();
+	return (Center * CosTheta + BasisRight * (SinTheta * FMath::Cos(Phi)) + BasisUp * (SinTheta * FMath::Sin(Phi))).GetSafeNormal();
+}
+
+bool GPWeaponTrace::PrepareShot(const ACharacter& Shooter, const AActor& Weapon, const FVector& Muzzle, double Range,
+	const FVector& ViewOrigin, const FVector& ViewDirection, bool bTopDown, FGPWeaponShotContext& OutContext, bool bDebug)
+{
 	if (!Shooter.GetWorld() || Muzzle.ContainsNaN() || ViewOrigin.ContainsNaN() || ViewDirection.ContainsNaN()
 		|| !FMath::IsFinite(Range) || Range < 1.0) { return false; }
 	const FVector ViewForward = ViewDirection.GetSafeNormal();
 	if (ViewForward.IsNearlyZero()) { return false; }
-
 	const FGPShotQuery Query(Shooter, Weapon);
-	const FVector CharacterLocation = Shooter.GetActorLocation();
 	FVector AimPoint;
-	FVector ShotDirection;
 	if (bTopDown)
 	{
 		if (!IntersectAimPlane(ViewOrigin, ViewForward, Muzzle.Z, AimPoint)) { return false; }
-		ShotDirection = GetHorizontalShotDirection(CharacterLocation, Shooter.GetActorForwardVector(), Muzzle, AimPoint);
+		OutContext.CenterDirection = GetHorizontalShotDirection(Shooter.GetActorLocation(),
+			Shooter.GetActorForwardVector(), Muzzle, AimPoint);
 	}
 	else
 	{
-		// 补上相机到枪口的距离，让第三人称准星覆盖整个枪口射程。
+		// 第三人称相机在枪口后方，选点时补上这段距离。贴脸目标落在枪口后方时沿视线发射，避免倒射。
 		const FVector ViewEnd = ViewOrigin + ViewForward * (Range + FVector::Distance(ViewOrigin, Muzzle));
 		const FHitResult AimHit = Query.FindBlockingHit(ViewOrigin, ViewEnd);
 		AimPoint = AimHit.bBlockingHit ? AimHit.ImpactPoint : ViewEnd;
 		const FVector ToAim = AimPoint - Muzzle;
-		ShotDirection = FVector::DotProduct(ToAim, ViewForward) > UE_KINDA_SMALL_NUMBER
+		OutContext.CenterDirection = FVector::DotProduct(ToAim, ViewForward) > UE_KINDA_SMALL_NUMBER
 			? ToAim.GetSafeNormal() : ViewForward;
 	}
-	if (ShotDirection.IsNearlyZero() || ShotDirection.ContainsNaN()) { return false; }
-
-	// 将枪管短段的起点限制在胶囊内部，避免从相机或武器本身开始漏检薄墙。
-	FVector BarrelStart = Shooter.GetCapsuleComponent()->GetComponentLocation();
+	if (OutContext.CenterDirection.IsNearlyZero() || OutContext.CenterDirection.ContainsNaN()) { return false; }
+	OutContext.AimPoint = AimPoint;
+	OutContext.Muzzle = Muzzle;
+	// 从角色胶囊内部查到枪口。仅从枪口起算会漏掉已被枪管穿过的薄墙或敌人。
+	OutContext.BarrelStart = Shooter.GetCapsuleComponent()->GetComponentLocation();
 	const double HalfSegment = Shooter.GetCapsuleComponent()->GetScaledCapsuleHalfHeight_WithoutHemisphere();
-	BarrelStart.Z = FMath::Clamp(Muzzle.Z, BarrelStart.Z - HalfSegment, BarrelStart.Z + HalfSegment);
-	const FHitResult BarrelHit = Query.FindBlockingHit(BarrelStart, Muzzle, &OutResult.bBarrelBlocked);
-
-	// 枪管先碰到敌人时直接采用该部位，不能从体内再向后方补打一枪。
-	OutResult.Start = BarrelHit.bBlockingHit ? BarrelStart : Muzzle;
-	const FVector ShotEnd = Muzzle + ShotDirection * Range;
-	OutResult.Hit = BarrelHit.bBlockingHit ? BarrelHit : Query.FindBlockingHit(Muzzle, ShotEnd);
-	OutResult.End = OutResult.Hit.bBlockingHit ? OutResult.Hit.ImpactPoint : ShotEnd;
+	OutContext.BarrelStart.Z = FMath::Clamp(Muzzle.Z, OutContext.BarrelStart.Z - HalfSegment, OutContext.BarrelStart.Z + HalfSegment);
+	OutContext.BarrelHit = Query.FindBlockingHit(OutContext.BarrelStart, Muzzle, &OutContext.bBarrelBlocked);
+	OutContext.bDebug = bDebug;
 #if ENABLE_DRAW_DEBUG
 	if (bDebug)
 	{
-		constexpr float Duration = 0.75f;
-		DrawDebugLine(&Query.World, ViewOrigin, AimPoint, FColor::Cyan, false, Duration);
-		if (BarrelHit.bBlockingHit)
-		{
-			DrawDebugLine(&Query.World, BarrelStart, OutResult.End, OutResult.bBarrelBlocked ? FColor::Red : FColor::Green,
-				false, Duration);
-		}
-		else
-		{
-			DrawDebugLine(&Query.World, BarrelStart, Muzzle, FColor::Yellow, false, Duration);
-			DrawDebugLine(&Query.World, Muzzle, OutResult.End, OutResult.Hit.bBlockingHit ? FColor::Green : FColor::White,
-				false, Duration);
-		}
+		// 两段共享线每发只画一次。枪管撞墙时保留红线，后续弹片不能用绿色命中线覆盖它。
+		DrawDebugLine(&Query.World, ViewOrigin, AimPoint, FColor::Cyan, false, 0.75f);
+		const bool bShortHit = OutContext.BarrelHit.bBlockingHit;
+		const FColor Color = bShortHit ? (OutContext.bBarrelBlocked ? FColor::Red : FColor::Green) : FColor::Yellow;
+		DrawDebugLine(&Query.World, OutContext.BarrelStart, bShortHit ? OutContext.BarrelHit.ImpactPoint : Muzzle,
+			Color, false, 0.75f);
 	}
 #endif
 	return true;
+}
+
+void GPWeaponTrace::TracePellet(const ACharacter& Shooter, const AActor& Weapon, const FGPWeaponShotContext& Context,
+	const FVector& Direction, double Range, FGPWeaponTraceResult& OutResult)
+{
+	OutResult.bBarrelBlocked = Context.bBarrelBlocked;
+	if (Context.BarrelHit.bBlockingHit)
+	{
+		// 枪管已伸进敌人时沿用首个部位。所有弹片都到这里为止，不再穿过目标继续向后打。
+		OutResult.Start = Context.BarrelStart;
+		OutResult.Hit = Context.BarrelHit;
+		OutResult.End = Context.BarrelHit.ImpactPoint;
+		return;
+	}
+
+	const FGPShotQuery Query(Shooter, Weapon);
+	const FVector End = Context.Muzzle + Direction * Range;
+	OutResult.Start = Context.Muzzle;
+	OutResult.Hit = Query.FindBlockingHit(Context.Muzzle, End);
+	OutResult.End = OutResult.Hit.bBlockingHit ? OutResult.Hit.ImpactPoint : End;
+#if ENABLE_DRAW_DEBUG
+	if (Context.bDebug)
+	{
+		DrawDebugLine(&Query.World, Context.Muzzle, OutResult.End, OutResult.Hit.bBlockingHit ? FColor::Green : FColor::White,
+			false, 0.75f);
+	}
+#endif
 }

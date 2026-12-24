@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/PlayerController.h"
+#include "Combat/GPWeaponRecoilState.h"
 #include "GPPlayerController.generated.h"
 
 
@@ -19,6 +20,8 @@ class AGPPlayerCharacter;
 enum class EGPWeaponType : uint8;
 struct FInputActionValue;
 struct FGameplayTag;
+struct FGPWeaponRecoilSettings;
+struct FGPShotImpact;
 
 UCLASS()
 class GPLAN_API AGPPlayerController : public APlayerController
@@ -35,6 +38,22 @@ protected:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 public:
+	/** 即时命中确认整发成功后排入一次镜头反馈。 */
+	void QueueWeaponRecoil(const AGPPlayerCharacter& PlayerCharacter, const FGPWeaponRecoilSettings& Settings);
+
+	/** 本地当前 Pawn 的即时命中结果只在本次调用内交给战斗 HUD。 */
+	void ShowShotImpacts(const AGPPlayerCharacter& PlayerCharacter, TConstArrayView<FGPShotImpact> Impacts,
+		uint32 StaticSurfaceMask);
+
+	/** 当前 Pawn 的切枪、切镜和退出入口只清反馈，不写旋转。 */
+	void ClearWeaponPresentation(const AGPPlayerCharacter& PlayerCharacter);
+
+	virtual void UpdateRotation(float DeltaTime) override;
+	virtual EMouseCursor::Type GetMouseCursor() const override;
+
+	/** HUD 和鼠标查询共用当前本地持枪 Pawn 的显示条件。 */
+	const AGPPlayerCharacter* GetCombatHUDCharacter() const;
+
 	/** GAS 初始化完成时由玩家 Pawn 调用，确保晚于接管的血条读到有效属性。 */
 	void RefreshPlayerHealthBar();
 
@@ -87,6 +106,12 @@ protected:
 	bool bMatchEnded = false;
 	bool bRestarting = false;
 
+private:
+	void ClearWeaponPresentation();
+	bool CanApplyWeaponRecoil(const AGPPlayerCharacter& PlayerCharacter) const;
+	FGPWeaponRecoilState WeaponRecoil;
+
+protected:
 	//---输入资产配置---//
 	/** 输入上下文映射IMC */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = Input)

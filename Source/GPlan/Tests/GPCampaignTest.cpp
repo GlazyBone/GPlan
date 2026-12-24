@@ -25,6 +25,8 @@
 #include "EngineUtils.h"
 #include "Framework/GPCampaignDirector.h"
 #include "Framework/GPGameMode.h"
+#include "Framework/GPPlayerController.h"
+#include "UI/GPCombatHUD.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerStart.h"
 #include "EngineUtils.h"
@@ -993,12 +995,15 @@ bool FGPWeaponHitscanCheckpointTest::RunTest(const FString& Parameters)
 	Scene->Mode->DefaultPawnClass = AGPTestHitscanCheckpointPlayer::StaticClass();
 	Director->Areas[0].Waves[0].EnemyCount = 1;
 	Director->FinishSpawning(FTransform::Identity);
-	APlayerController* Controller = Scene->World->SpawnActor<APlayerController>();
+	AGPPlayerController* Controller = Scene->World->SpawnActor<AGPPlayerController>();
 	AGPTestHitscanCheckpointPlayer* Player = Scene->World->SpawnActor<AGPTestHitscanCheckpointPlayer>(
 		FVector(0, 0, 200), FRotator::ZeroRotator);
 	ACameraActor* Camera = Scene->World->SpawnActor<ACameraActor>();
 	if (!TestTrue(TEXT("测试玩家、控制器与相机"), Player && Controller && Camera)) { return false; }
 	Controller->Possess(Player);
+	Controller->ClientSetHUD(AGPCombatHUD::StaticClass());
+	AGPCombatHUD* HUD = Controller->GetHUD<AGPCombatHUD>();
+	if (!TestNotNull(TEXT("测试图使用战斗 HUD"), HUD)) { return false; }
 	AGPPlayerState* State = Player->GetPlayerState<AGPPlayerState>();
 	auto* Rifle = Cast<AGPTestHitscanRifle>(Player->GetWeaponComponent()->GetCurrentWeapon());
 	if (!TestTrue(TEXT("测试玩家状态与即时命中步枪"), State && Rifle)) { return false; }
@@ -1026,6 +1031,7 @@ bool FGPWeaponHitscanCheckpointTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("死亡来源记录原武器"), Player->Listener->LastDamageCauser == Rifle);
 	TestEqual(TEXT("清区只记一次击杀"), Scene->Mode->GetEnemiesKilled(), 1);
 	TestEqual(TEXT("清区致命一发消耗后剩一发"), Player->Listener->LastMagazine, 1);
+	TestEqual(TEXT("真实开火清区后，死亡前仍有命中标记"), HUD->HitMarkerType, EGPShotImpactType::EnemyBody);
 	int32 Projectiles = 0;
 	for (TActorIterator<AGPProjectile> It(Scene->World); It; ++It) { ++Projectiles; }
 	TestEqual(TEXT("清区全程没有实体枪弹"), Projectiles, 0);
@@ -1038,8 +1044,10 @@ bool FGPWeaponHitscanCheckpointTest::RunTest(const FString& Parameters)
 	DeathSpec.Data->SetSetByCallerMagnitude(GPGameplayTags::Data_Damage, 1000.f);
 	Source->ApplyGameplayEffectSpecToTarget(*DeathSpec.Data, Target);
 	TestTrue(TEXT("区间玩家真实死亡"), Player->IsDead());
+	TestNull(TEXT("战役等待重生时隐藏准星"), Controller->GetCombatHUDCharacter());
+	TestTrue(TEXT("战役死亡同步清除短提示"), HUD->HitMarkerEndsAt == 0 && HUD->ImpactFlashes.IsEmpty());
 
-	ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Scene, Controller, Director, State,
+	ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Scene, Controller, Director, State, Camera, HUD,
 		Previous = TWeakObjectPtr<AGPPlayerCharacter>(Player), Frames = 0]() mutable
 	{
 		if (!Scene->TickFrame()) { return false; }
@@ -1058,6 +1066,20 @@ bool FGPWeaponHitscanCheckpointTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("重试恢复清区后的一发"), Current->Listener->LastMagazine, 1);
 		TestEqual(TEXT("未多退一发到备弹"), Current->Listener->LastReserve, 2);
 		TestEqual(TEXT("保留清区击杀"), Scene->Mode->GetEnemiesKilled(), 1);
+		TestTrue(TEXT("正式重生后原战斗 HUD 恢复准星且无旧 X"), Controller->GetHUD() == HUD
+			&& Controller->GetCombatHUDCharacter() == Current && HUD->HitMarkerEndsAt == 0);
+		// 用恢复的末发实射近处敌人，确认新 Pawn 能向原控制器的 HUD 提交反馈。
+		auto* TargetEnemy = Scene->World->SpawnActor<AGPEnemyCharacter>(
+			Current->GetActorLocation() + FVector(600, 0, 0), FRotator::ZeroRotator);
+		if (!TestNotNull(TEXT("重生后用于验证新射击的敌人"), TargetEnemy)) { return true; }
+		const FVector RespawnView = Current->GetActorLocation() + FVector(0, 60, 70);
+		Camera->SetActorLocationAndRotation(RespawnView, (TargetEnemy->GetActorLocation() - RespawnView).Rotation());
+		Controller->SetViewTarget(Camera);
+		Controller->PlayerCameraManager->UpdateCamera(0.0f);
+		Current->StartWeaponFire();
+		Current->StopWeaponFire();
+		TestEqual(TEXT("恢复的步枪实际命中重生后的目标"), TargetEnemy->GetHP(), 75.0f);
+		TestEqual(TEXT("重生后的新命中显示白色 X"), HUD->HitMarkerType, EGPShotImpactType::EnemyBody);
 		return true;
 	}));
 	return true;

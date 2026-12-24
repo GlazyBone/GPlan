@@ -247,8 +247,15 @@ public:
 	{
 		HitscanDamageEffectClass = bValid ? UGPTestHitscanDamage::StaticClass() : nullptr;
 	}
+	void SetPelletsForTest(int32 Count, float SpreadDegrees)
+	{
+		PelletsPerShot = Count;
+		SpreadHalfAngleDegrees = SpreadDegrees;
+	}
+	void SetSpreadSeedForTest(int32 Seed) { SpreadRandom.Initialize(Seed); }
 	void SetMuzzleForTest(bool bValid) { MuzzleSocketName = bValid ? TEXT("Muzzle") : TEXT("MissingMuzzle"); }
 	void SetBaseDamageForTest(float Damage) { BaseDamage = Damage; }
+	FGPWeaponRecoilSettings& GetRecoilForTest() { return Recoil; }
 
 protected:
 	virtual void BeginPlay() override
@@ -261,6 +268,16 @@ protected:
 		TestMesh->GetMeshOnlySocketList().Add(Socket);
 		GetWeaponMesh()->SetSkeletalMesh(TestMesh);
 	}
+};
+
+UCLASS(Transient)
+class UGPTestHPChangeListener : public UObject
+{
+	GENERATED_BODY()
+public:
+	int32 Count = 0;
+	UFUNCTION()
+	void OnChanged(float CurrentHP, float MaxHP, float Delta) { ++Count; }
 };
 
 UCLASS(Transient)
